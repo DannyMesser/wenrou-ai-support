@@ -1,0 +1,25 @@
+# Local runtime state & private configuration (NEVER commit)
+config.local.json
+data/
+worktrees/
+logs/
+*.db
+*.db-wal
+*.db-shm
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.vscode/
+.idea/
+
+# OS & temporary artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.tmp
+*.bak

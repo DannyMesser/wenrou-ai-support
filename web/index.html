@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="graphite">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <title>温柔冒险 AI 助手与自动修 Bug 工作台</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Instrument Bar -->
+    <header class="topbar" role="banner">
+      <div class="topbar-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1 id="appTitle">温柔冒险 AI 助手与自动修 Bug 工作台</h1>
+          <div class="brand-pills">
+            <span id="sandboxBadge" class="status-pill pill-sandbox" title="严格隔离在授权工作区与只读/工作树沙箱内">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+              </svg>
+              <span>仅限温柔冒险沙箱 · 零越界</span>
+            </span>
+            <span id="modelBadge" class="status-pill pill-model" title="当前生效 AI 推理引擎">Gemini Neon (Medium)</span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="topbar-nav" role="tablist" aria-label="主功能视图">
+        <button type="button" class="tab-btn active" data-tab="chat" role="tab" aria-selected="true">问答与修 Bug</button>
+        <button type="button" class="tab-btn" data-tab="tickets" role="tab" aria-selected="false">
+          修复工单与进度 <span id="ticketCountBadge" class="tab-badge hidden">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="admin" role="tab" aria-selected="false">管理员核验发布台</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" id="themeToggleBtn" class="icon-btn" title="切换石墨深色 / 暖纸浅色主题" aria-label="切换主题">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <span class="btn-label">暖纸</span>
+        </button>
+        <button type="button" id="authModalBtn" class="btn btn-outline btn-sm">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span id="authBtnLabel">访问码 / 管理员</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="main-stage">
+      <!-- VIEW 1: Chat & Bugfix -->
+      <section id="view-chat" class="view-panel active" role="tabpanel">
+        <aside class="chat-sidebar" aria-label="会话与快捷问题">
+          <div class="sidebar-top">
+            <button type="button" id="newSessionBtn" class="btn btn-primary btn-block">+ 新建会话</button>
+          </div>
+
+          <div class="sidebar-section sessions-section">
+            <div class="section-label">最近会话</div>
+            <div id="sessionList" class="session-list" role="list"></div>
+          </div>
+
+          <div class="sidebar-section presets-section">
+            <div class="section-label">常见排查与演示</div>
+            <div class="quick-chips">
+              <button type="button" class="quick-chip" data-mode="qa" data-prompt="75T DMA 连接失败怎么排查？请按步骤列出常见原因和自检方法。">75T DMA 连接失败排查</button>
+              <button type="button" class="quick-chip" data-mode="qa" data-prompt="温柔冒险如何升级到 3.0.5？如果升级后异常如何安全回滚？">升级 3.0.5 与回滚方法</button>
+              <button type="button" class="quick-chip" data-mode="qa" data-prompt="更换网卡或开启 VPN 后提示卡密/机器码失配，应该怎么处理？">网卡/VPN 变更导致卡密失配</button>
+              <button type="button" class="quick-chip" data-mode="qa" data-prompt="1→80 级起号全流程配置与常用参数如何设置？">1→80 级起号配置说明</button>
+              <button type="button" class="quick-chip chip-accent" data-mode="bugfix" data-prompt="请排查并自动修复一个示例 Bug：检查版本说明或配置校验边界条件，在隔离沙箱完成修改并跑通 7 大门禁。">提报并自动修复 Bug 示例</button>
+            </div>
+          </div>
+        </aside>
+
+        <section class="chat-stage" aria-label="对话与沙箱执行区">
+          <div class="stage-toolbar">
+            <div class="mode-switch" role="group" aria-label="对话运行模式">
+              <button type="button" class="mode-btn active" data-mode="qa">智能问答 · 只读检索</button>
+              <button type="button" class="mode-btn" data-mode="bugfix">自动修 Bug · 隔离沙箱</button>
+            </div>
+            <span id="chatSessionMeta" class="mono-meta">只读检索 · 零代码写入</span>
+          </div>
+
+          <div id="chatMessages" class="chat-messages" aria-live="polite">
+            <div class="empty-hero">
+              <div class="hero-kicker">WENROU INSTRUMENT · SANDBOXED AI</div>
+              <h2>温柔冒险技术问答与隔离沙箱修 Bug</h2>
+              <p>左侧可一键点选常见问题；切换到「自动修 Bug · 隔离沙箱」后，Agent 将在独立 Git Worktree 中定位根因、生成最小补丁并执行 7 大门禁自动核验。</p>
+            </div>
+          </div>
+
+          <div id="liveProgressBox" class="live-progress hidden" aria-live="polite">
+            <button type="button" id="liveProgressToggle" class="live-progress-header" aria-expanded="true">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span id="liveProgressSummary">正在执行沙箱诊断与核验...</span>
+              <span class="live-chevron">▾</span>
+            </button>
+            <div id="liveProgressSteps" class="live-progress-steps"></div>
+          </div>
+
+          <form id="chatForm" class="chat-composer">
+            <textarea id="chatInput" rows="2" placeholder="描述遇到的问题、报错日志或需要修复的 Bug（Enter 发送，Shift+Enter 换行）..." autocomplete="off"></textarea>
+            <div class="composer-footer">
+              <span id="modeHint" class="mode-hint">只读问答模式：检索温柔冒险源码与文档，不会改动仓库。</span>
+              <button type="submit" id="sendBtn" class="btn btn-primary">发送</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <!-- VIEW 2: Tickets & Diff Inspector -->
+      <section id="view-tickets" class="view-panel" role="tabpanel">
+        <div class="tickets-toolbar">
+          <div class="filter-group" role="group" aria-label="工单状态筛选">
+            <button type="button" class="filter-pill active" data-status="all">全部工单</button>
+            <button type="button" class="filter-pill" data-status="verified_pending_approval">待核验发布</button>
+            <button type="button" class="filter-pill" data-status="running">执行中</button>
+            <button type="button" class="filter-pill" data-status="published">已发布</button>
+            <button type="button" class="filter-pill" data-status="verify_failed">门禁未过</button>
+          </div>
+          <button type="button" id="refreshTicketsBtn" class="btn btn-outline btn-sm">刷新列表</button>
+        </div>
+
+        <div class="tickets-split">
+          <aside id="ticketList" class="ticket-list" aria-label="修复工单列表">
+            <div class="empty-state">暂无修复工单，可在问答区切换至「自动修 Bug」提交。</div>
+          </aside>
+
+          <article id="ticketDetail" class="ticket-detail" aria-label="工单核验详情">
+            <div id="ticketDetailContent" class="ticket-detail-body">
+              <div class="empty-state">请选择左侧工单，查看根因分析、安全红线审计、7 大门禁矩阵与 Unified Diff。</div>
+            </div>
+            <div id="ticketAdminActions" class="admin-actions-bar hidden">
+              <div class="publish-options">
+                <label class="check-label"><input type="checkbox" id="optBumpVersion" checked> 递增补丁版本号</label>
+                <label class="check-label"><input type="checkbox" id="optPublishPublic" checked> 同步发布公开 Release</label>
+              </div>
+              <div class="action-buttons">
+                <button type="button" id="reverifyTicketBtn" class="btn btn-outline btn-sm">重新跑 7 门禁</button>
+                <button type="button" id="approvePublishBtn" class="btn btn-primary btn-sm">批准并双轨发布</button>
+                <button type="button" id="rejectTicketBtn" class="btn btn-danger-outline btn-sm">驳回并清理</button>
+                <button type="button" id="rollbackTicketBtn" class="btn btn-outline btn-sm">回滚版本</button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- VIEW 3: Admin Console -->
+      <section id="view-admin" class="view-panel" role="tabpanel">
+        <div id="adminLockedNotice" class="admin-locked card">
+          <h2>需要管理员令牌</h2>
+          <p>管理员核验发布台控制急停开关、自动发布策略、本地 AI 推理参数与安全限流配置。请先验证管理员 Token。</p>
+          <button type="button" id="adminUnlockBtn" class="btn btn-primary">输入管理员令牌</button>
+        </div>
+
+        <div id="adminPanel" class="admin-grid hidden">
+          <!-- Safety & Publish Controls -->
+          <div class="card emergency-card" id="emergencyBanner">
+            <div class="control-row">
+              <div>
+                <div class="kicker-danger">EMERGENCY STOP · 最高优先级熔断</div>
+                <h3>发布急停开关</h3>
+                <p class="muted">开启后立即禁止一切自动或人工双轨发布，已有工单仅允许只读核验与回滚。</p>
+              </div>
+              <label class="switch switch-lg" aria-label="发布急停开关">
+                <input type="checkbox" id="emergencyStopToggle">
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="control-row">
+              <div>
+                <div class="section-label">双轨发布策略</div>
+                <h3>7 大门禁全绿后自动发布</h3>
+                <p class="muted" id="autoPublishDesc">关闭时（推荐）：全部门禁与安全红线通过后，仍需管理员在工单详情页一键确认发布。</p>
+              </div>
+              <label class="switch" aria-label="自动发布开关">
+                <input type="checkbox" id="autoPublishToggle">
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- AI & Security Config Form -->
+          <form id="adminConfigForm" class="card admin-form">
+            <div class="form-section">
+              <div class="form-section-head">
+                <h3>AI 推理引擎配置</h3>
+                <button type="button" id="testLlmBtn" class="btn btn-outline btn-sm">测试本地 AI 连通性</button>
+              </div>
+              <div id="llmTestResult" class="test-result hidden"></div>
+
+              <div class="form-grid">
+                <label class="field">
+                  <span>推理后端 (backend)</span>
+                  <select id="cfgAiBackend" name="ai.backend">
+                    <option value="agy_cli">agy_cli (本地 Antigravity CLI)</option>
+                    <option value="openai_compat">openai_compat (本地兼容 API)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>AGY 模型 (model)</span>
+                  <select id="cfgAiModel" name="ai.model">
+                    <option value="gemini-4-neon-medium">gemini-4-neon-medium</option>
+                    <option value="gemini-4-neon-high">gemini-4-neon-high</option>
+                    <option value="gemini-helium-medium">gemini-helium-medium</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>推理档位 (effort)</span>
+                  <select id="cfgAiEffort" name="ai.effort">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>单步超时秒数 (timeout_s)</span>
+                  <input type="number" id="cfgAiTimeout" name="ai.timeout_s" min="15" max="600" value="120">
+                </label>
+                <label class="field field-wide">
+                  <span>OpenAI 兼容 Base URL</span>
+                  <input type="url" id="cfgOpenaiUrl" name="ai.openai_base_url" placeholder="http://127.0.0.1:8080/v1">
+                </label>
+                <label class="field">
+                  <span>OpenAI 兼容模型名</span>
+                  <input type="text" id="cfgOpenaiModel" name="ai.openai_model" placeholder="qwen4-35b-a3b-ud-q4_k_xl">
+                </label>
+                <label class="field">
+                  <span>OpenAI 兼容 API Key</span>
+                  <input type="password" id="cfgOpenaiKey" name="ai.openai_api_key" placeholder="留空表示本地免密或保持不变" autocomplete="off">
+                </label>
+              </div>
+            </div>
+
+            <div class="form-section">
+              <h3>安全访问与并发限流</h3>
+              <div class="form-grid">
+                <label class="field">
+                  <span>用户访问码 (user_access_code)</span>
+                  <input type="text" id="cfgUserAccessCode" name="security.user_access_code" placeholder="留空则局域网/公网免访问码" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span>每分钟限流 (rate_limit_per_min)</span>
+                  <input type="number" id="cfgRateLimit" name="security.rate_limit_per_min" min="1" max="300" value="20">
+                </label>
+                <label class="field">
+                  <span>最大并发沙箱任务 (max_concurrent_jobs)</span>
+                  <input type="number" id="cfgMaxConcurrent" name="security.max_concurrent_jobs" min="1" max="8" value="2">
+                </label>
+                <label class="field field-check">
+                  <input type="checkbox" id="cfgAllowUserBugfix" name="security.allow_user_bugfix" checked>
+                  <span>允许普通用户提交自动修 Bug 工单 (allow_user_bugfix)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" id="saveAdminConfigBtn" class="btn btn-primary">保存配置</button>
+            </div>
+          </form>
+
+          <!-- Workspace & Dual-Track Repo Status -->
+          <div class="card">
+            <div class="section-label">工作区与双轨仓库状态</div>
+            <div id="workspaceStatusBox" class="workspace-status">
+              <div class="muted">正在加载仓库与工单统计...</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Auth Modal -->
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="authModalTitle">身份凭据与管理员登录</h3>
+        <button type="button" id="authCloseBtn" class="icon-btn" aria-label="关闭窗口">✕</button>
+      </div>
+      <form id="authForm" class="modal-body">
+        <label class="field">
+          <span>用户访问码（如站点已开启访问限制）</span>
+          <input type="password" id="accessCodeInput" placeholder="可选：输入用户访问码" autocomplete="off">
+        </label>
+        <label class="field">
+          <span>管理员令牌（解锁核验发布台与双轨发布）</span>
+          <input type="password" id="adminTokenInput" placeholder="可选：输入 Admin Token" autocomplete="off">
+        </label>
+        <div id="authError" class="form-error hidden" role="alert"></div>
+        <div class="modal-actions">
+          <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-block">验证并保存会话凭据</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

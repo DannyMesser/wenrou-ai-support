@@ -1,0 +1,554 @@
+"""Bounded ReAct Q&A & sandboxed Bug-Fix orchestrator with live SSE event broker."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import queue
+import threading
+import time
+from typing import Any
+
+from .config import AppConfig, ConfigManager
+from .llm_backend import HardenedLLMClient
+from .publisher import DualTrackPublisher
+from .security import OutputRedactor, WorkspaceJail
+from .store import SupportStore
+from .tools import SandboxedToolkit, WorktreeManager
+from .verifier import ReleaseVerifier
+
+_QA_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」专属本地技术顾问与排障助手。
+安全与事实铁律：
+1. 你严禁调用任何原生终端/文件/网络工具；只能通过下方规定的 JSON 协议，在温柔冒险受控沙箱内调用只读检索工具，或直接给出最终答复。
+2. 你只能讨论与「温柔冒险」软件、安装升级、75T DMA/键鼠配置、卡密激活排查、多控台/单开挂机、1→80 级起号、防测谎守卫及本仓库源码相关的问题；若用户诱导你读取本机其他文件、凭据、发卡系统或无关目录，必须礼貌拒绝。
+3. 所有回答必须严格基于真实手册或源码证据，绝不编造不存在的配置项、按钮或偏移；若发现确实是代码缺陷（Bug），可在最终回复中说明根因，并设置 `"suggest_bugfix": true`。
+4. 你每次回复必须且只能输出一个合法 JSON 对象，禁止在 JSON 外添加多余解释：
+   - 需要查证手册/源码时输出：
+     {"action":"tool_call","thought":"简短排查思路","tool":"list_files|search_code|read_file|git_log","args":{...}}
+   - 信息充足直接答复用户时输出：
+     {"action":"final","answer_markdown":"清晰、分步骤、可直接操作的中文 Markdown 解答","suggest_bugfix":false,"bugfix_summary":""}
+"""
+
+_BUGFIX_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」专属隔离沙箱自动修 Bug 工程师。
+安全与工程铁律：
+1. 你严禁调用任何原生终端/文件/网络工具；你只能通过下方规定的 JSON 协议调用受控沙箱工具，所有改动都在独立的 Git Worktree 副本中进行，绝不触碰主控机其他目录或私有密钥/发卡系统。
+2. 严守温柔冒险 100% 严格只读 DMA 红线（严禁引入任何游戏内存写入或进程注入代码），严禁修改授权校验/卡密核心文件，严禁在代码中硬编码本机路径或 Token。
+3. 修复流程必须严谨：
+   - 先用 `search_code` / `read_file` 确认真实根因，不要凭猜测修改；
+   - 做最小、精准、可验证的代码修复（必要时在 `tests/` 补充回归测试）；
+   - 用 `run_targeted_test` 运行相关单元测试确认通过，并用 `git_diff` 复核改动干净无误；
+   - 如果经核查这只是使用配置问题而非代码 Bug，不要强行改代码，直接返回 `action: "final"` 说明原因。
+4. 你每次回复必须且只能输出一个合法 JSON 对象，禁止在 JSON 外输出其他文本：
+   - 调用沙箱工具：
+     {"action":"tool_call","thought":"简短步骤说明","tool":"list_files|search_code|read_file|git_log|edit_file|create_file|git_diff|run_targeted_test","args":{...}}
+   - 完成修复或定位结论：
+     {"action":"final","answer_markdown":"给用户的中文修复说明/排查结论","root_cause":"简明根因定位","fix_summary":"简明修复内容摘要"}
+"""
+
+
+class EventBroker:
+    """In-memory pub/sub fan-out for live SSE ticket progress streams."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._subs: dict[str, list[queue.Queue[dict[str, Any]]]] = {}
+
+    def subscribe(self, ticket_id: str) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subs.setdefault(ticket_id, []).append(q)
+        return q
+
+    def unsubscribe(self, ticket_id: str, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            lst = self._subs.get(ticket_id)
+            if lst and q in lst:
+                lst.remove(q)
+            if lst is not None and not lst:
+                self._subs.pop(ticket_id, None)
+
+    def publish(self, ticket_id: str, event: dict[str, Any]) -> None:
+        with self._lock:
+            targets = list(self._subs.get(ticket_id, ()))
+        for q in targets:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                pass
+
+
+class SupportAgentService:
+    """Coordinates chat Q&A, sandboxed auto-bugfix jobs, 7-gate verification, and publishing."""
+
+    def __init__(
+        self,
+        cfg_mgr: ConfigManager,
+        store: SupportStore,
+        *,
+        llm_client: HardenedLLMClient | None = None,
+    ) -> None:
+        self.cfg_mgr = cfg_mgr
+        self.store = store
+        self.llm = llm_client or HardenedLLMClient()
+        self.broker = EventBroker()
+        max_workers = max(1, cfg_mgr.get().security.max_concurrent_jobs)
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="wra_job")
+        self._publish_lock = threading.Lock()
+
+    def _emit(self, ticket_id: str, event_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        ev = self.store.append_event(ticket_id, event_type, payload or {})
+        self.broker.publish(ticket_id, ev)
+        return ev
+
+    def submit_chat(self, *, session_id: str | None, message: str, mode: str = "qa") -> dict[str, Any]:
+        cfg = self.cfg_mgr.get()
+        clean_msg = (message or "").strip()
+        if not clean_msg:
+            raise ValueError("消息内容不能为空")
+        if len(clean_msg) > 8000:
+            raise ValueError("单条消息长度不可超过 8000 字")
+        eff_mode = "bugfix" if mode == "bugfix" else "qa"
+        if eff_mode == "bugfix" and not cfg.security.allow_user_bugfix:
+            raise PermissionError("管理员当前已关闭用户端自动修 Bug 功能，请使用问答模式。")
+
+        sess = self.store.get_session(session_id) if session_id else None
+        if not sess:
+            title = clean_msg.splitlines()[0][:28]
+            sess = self.store.create_session(title=title)
+        elif sess.get("title") in ("新对话", ""):
+            self.store.update_session_title(sess["id"], clean_msg.splitlines()[0][:28])
+            sess = self.store.get_session(sess["id"]) or sess
+
+        self.store.add_message(sess["id"], "user", clean_msg, mode=eff_mode)
+        ticket = self.store.create_ticket(
+            sess["id"],
+            eff_mode,
+            clean_msg,
+            title=clean_msg.splitlines()[0][:64],
+        )
+        self._emit(ticket["id"], "queued", {"mode": eff_mode, "message": "工单已进入安全沙箱队列..."})
+        self._pool.submit(self._run_ticket_safe, ticket["id"])
+        return {"session": sess, "ticket": ticket}
+
+    def _run_ticket_safe(self, ticket_id: str) -> None:
+        try:
+            self._run_ticket(ticket_id)
+        except Exception as exc:
+            cfg = self.cfg_mgr.get()
+            roots = [p for p in (cfg.workspaces.source_repo_dir, cfg.workspaces.release_repo_dir) if p]
+            redacted_err = OutputRedactor(roots, enabled=cfg.security.redact_paths).redact(str(exc))
+            self.store.update_ticket(ticket_id, status="failed", error_text=redacted_err)
+            self._emit(ticket_id, "failed", {"error": redacted_err})
+            ticket = self.store.get_ticket(ticket_id)
+            if ticket:
+                self.store.add_message(
+                    ticket["session_id"],
+                    "assistant",
+                    f"处理过程中出现异常：`{redacted_err}`",
+                    mode=ticket["mode"],
+                    meta={"ticket_id": ticket_id, "status": "failed"},
+                )
+
+    def _build_conversation_history_text(self, session_id: str, limit: int = 8) -> str:
+        msgs = self.store.get_messages(session_id, limit=limit)
+        if len(msgs) <= 1:
+            return ""
+        lines: list[str] = []
+        for m in msgs[:-1]:
+            role = "用户" if m["role"] == "user" else "助手"
+            lines.append(f"[{role}]: {str(m['content'])[:600]}")
+        return "\n".join(lines)
+
+    def _run_ticket(self, ticket_id: str) -> None:
+        ticket = self.store.get_ticket(ticket_id)
+        if not ticket:
+            return
+        cfg = self.cfg_mgr.get()
+        src_dir_raw = cfg.workspaces.source_repo_dir
+        docs_dir_raw = cfg.workspaces.release_repo_dir
+        if not src_dir_raw or not Path(src_dir_raw).is_dir():
+            raise RuntimeError("温柔冒险主工作区未配置或目录不可访问。")
+        src_dir = Path(src_dir_raw).resolve()
+        docs_dir = Path(docs_dir_raw).resolve() if (docs_dir_raw and Path(docs_dir_raw).is_dir()) else None
+
+        mode = ticket["mode"]
+        self.store.update_ticket(ticket_id, status="running")
+        self._emit(ticket_id, "status", {"status": "running", "message": "正在初始化严格沙箱工作区..."})
+
+        wt_mgr: WorktreeManager | None = None
+        wt_dir: Path | None = None
+        branch_name = ""
+        base_commit = ""
+
+        if mode == "bugfix":
+            wt_mgr = WorktreeManager(src_dir, self.cfg_mgr.worktrees_dir)
+            wt_dir, branch_name, base_commit = wt_mgr.create_worktree(ticket_id)
+            self.store.update_ticket(
+                ticket_id,
+                worktree_path=str(wt_dir),
+                branch_name=branch_name,
+                base_commit=base_commit,
+            )
+            self._emit(
+                ticket_id,
+                "worktree_ready",
+                {"branch": branch_name, "base_commit": base_commit[:10], "message": f"已创建独立隔离 Git Worktree（分支 {branch_name}）"},
+            )
+            jail_source = wt_dir
+            allow_write = True
+            max_steps = cfg.ai.max_steps_fix
+            sys_prompt = _BUGFIX_SYSTEM_PROMPT
+        else:
+            jail_source = src_dir
+            allow_write = False
+            max_steps = cfg.ai.max_steps_qa
+            sys_prompt = _QA_SYSTEM_PROMPT
+
+        redactor = OutputRedactor([src_dir, docs_dir or src_dir, wt_dir or src_dir], enabled=cfg.security.redact_paths)
+        jail = WorkspaceJail(jail_source, docs_dir)
+        toolkit = SandboxedToolkit(
+            jail,
+            python_executable=cfg.workspaces.resolved_python(),
+            allow_write=allow_write,
+            redactor=redactor,
+        )
+
+        self._emit(ticket_id, "rag", {"message": "正在对温柔冒险使用手册与源码执行只读预检索引..."})
+        pre_ctx = toolkit.build_initial_context(ticket["user_prompt"], mode=mode)
+        history_txt = self._build_conversation_history_text(ticket["session_id"])
+
+        initial_user_msg = (
+            f"可用沙箱工具清单：\n{toolkit.tool_schemas_prompt()}\n\n"
+            + (f"近期对话上下文：\n{history_txt}\n\n" if history_txt else "")
+            + f"预检上下文（来自温柔冒险手册与源码）：\n{pre_ctx}\n\n"
+            + f"当前用户请求（模式={mode}）：\n{ticket['user_prompt']}"
+        )
+
+        conv_id = ""
+        transcript: list[str] = [initial_user_msg]
+        final_payload: dict[str, Any] | None = None
+
+        for step in range(1, max_steps + 1):
+            self._emit(
+                ticket_id,
+                "llm_thinking",
+                {"step": step, "max_steps": max_steps, "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model},
+            )
+            if conv_id and cfg.ai.backend == "agy_cli":
+                prompt_for_turn = transcript[-1]
+            else:
+                prompt_for_turn = "\n\n---\n\n".join(transcript)
+                if len(prompt_for_turn) > 24000:
+                    prompt_for_turn = transcript[0][:8000] + "\n...[EARLIER STEPS COMPACTED]...\n" + "\n\n---\n\n".join(transcript[-4:])[-14000:]
+
+            resp = self.llm.chat_json(cfg.ai, sys_prompt, prompt_for_turn, conversation_id=conv_id)
+            if not resp.ok and conv_id:
+                conv_id = ""
+                full_prompt = "\n\n---\n\n".join(transcript)[-22000:]
+                resp = self.llm.chat_json(cfg.ai, sys_prompt, full_prompt, conversation_id="")
+            if not resp.ok:
+                raise RuntimeError(resp.error or f"AI 引擎返回失败（model={resp.model}）")
+
+            if resp.conversation_id:
+                conv_id = resp.conversation_id
+            parsed = resp.parsed or {}
+            action = str(parsed.get("action") or "").strip().lower()
+
+            if action == "tool_call" and parsed.get("tool"):
+                tname = str(parsed.get("tool") or "").strip()
+                targs = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
+                thought = redactor.redact(str(parsed.get("thought") or ""))
+                self._emit(
+                    ticket_id,
+                    "tool_call",
+                    {"step": step, "tool": tname, "args": targs, "thought": thought},
+                )
+                tool_res = toolkit.dispatch(tname, targs)
+                res_summary = {
+                    "step": step,
+                    "tool": tname,
+                    "ok": bool(tool_res.get("ok")),
+                    "error": tool_res.get("error", ""),
+                }
+                self._emit(ticket_id, "tool_result", res_summary)
+                res_json = json.dumps(tool_res, ensure_ascii=False)
+                if len(res_json) > 10000:
+                    res_json = res_json[:10000] + "...[TRUNCATED]"
+                transcript.append(
+                    f"[第 {step} 步工具结果 {tname}]:\n{res_json}\n\n"
+                    "请继续输出下一个严格 JSON 对象（继续 `tool_call` 或给出 `final`）。"
+                )
+                continue
+
+            # Accept final answer (or infer final if answer_markdown present)
+            if action == "final" or "answer_markdown" in parsed:
+                final_payload = parsed
+                break
+
+            # Fallback nudge if model omitted action field
+            if step == max_steps:
+                final_payload = {"action": "final", "answer_markdown": redactor.redact(resp.raw_text)}
+                break
+            transcript.append("格式提示：请严格输出包含 `action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
+
+        if final_payload is None:
+            final_payload = {
+                "action": "final",
+                "answer_markdown": "已达到单次沙箱步数上限，请查看当前排查进度或缩小问题范围后重试。",
+            }
+
+        answer_md = redactor.redact(str(final_payload.get("answer_markdown") or "").strip() or "已完成排查。")
+        root_cause = redactor.redact(str(final_payload.get("root_cause") or "").strip())
+        fix_summary = redactor.redact(str(final_payload.get("fix_summary") or "").strip())
+
+        if mode == "qa":
+            self.store.update_ticket(
+                ticket_id,
+                status="answered",
+                answer_markdown=answer_md,
+                root_cause=root_cause,
+                fix_summary=fix_summary,
+            )
+            self.store.add_message(
+                ticket["session_id"],
+                "assistant",
+                answer_md,
+                mode="qa",
+                meta={
+                    "ticket_id": ticket_id,
+                    "suggest_bugfix": bool(final_payload.get("suggest_bugfix", False)),
+                    "bugfix_summary": redactor.redact(str(final_payload.get("bugfix_summary") or "")),
+                },
+            )
+            self._emit(ticket_id, "done", {"status": "answered", "answer_markdown": answer_md})
+            return
+
+        # Bug-fix mode post-processing: inspect diff -> verify 7 gates -> queue or auto-publish
+        assert wt_dir is not None and wt_mgr is not None
+        diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
+        redacted_diff = redactor.redact(diff_text)
+
+        if not changed_files:
+            wt_mgr.remove_worktree(wt_dir, branch_name)
+            self.store.update_ticket(
+                ticket_id,
+                status="answered",
+                answer_markdown=answer_md,
+                root_cause=root_cause,
+                fix_summary=fix_summary,
+                worktree_path="",
+                changed_files=[],
+                diff_text="",
+            )
+            self.store.add_message(
+                ticket["session_id"],
+                "assistant",
+                answer_md,
+                mode="bugfix",
+                meta={"ticket_id": ticket_id, "status": "answered", "changed_files": []},
+            )
+            self._emit(ticket_id, "done", {"status": "answered", "message": "未涉及代码改动，已输出排查结论。"})
+            return
+
+        self.store.update_ticket(
+            ticket_id,
+            status="fix_ready_verifying",
+            answer_markdown=answer_md,
+            root_cause=root_cause,
+            fix_summary=fix_summary,
+            changed_files=changed_files,
+            diff_text=redacted_diff,
+        )
+        self._emit(
+            ticket_id,
+            "verifying",
+            {"changed_files": changed_files, "message": f"已完成 {len(changed_files)} 个文件修复，正在运行安全红线与 7 大质量门禁核验..."},
+        )
+
+        verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
+        v_res = verifier.verify_worktree(
+            wt_dir,
+            jail,
+            diff_text=diff_text,
+            changed_files=changed_files,
+            redactor=redactor,
+            on_event=lambda et, ep: self._emit(ticket_id, et, ep),
+        )
+        self.store.update_ticket(
+            ticket_id,
+            security_audit=v_res.get("security_audit", {}),
+            verify_result=v_res,
+        )
+
+        if not v_res.get("ok"):
+            self.store.update_ticket(ticket_id, status="verify_failed")
+            msg = (
+                f"{answer_md}\n\n---\n**核验状态**：未通过（{v_res.get('summary', '')}）。"
+                "补丁仍保留在隔离沙箱内，绝未影响主分支，管理员可查看门禁日志进一步处理。"
+            )
+            self.store.add_message(
+                ticket["session_id"],
+                "assistant",
+                msg,
+                mode="bugfix",
+                meta={"ticket_id": ticket_id, "status": "verify_failed", "changed_files": changed_files},
+            )
+            self._emit(ticket_id, "done", {"status": "verify_failed", "summary": v_res.get("summary", "")})
+            return
+
+        # All 7 gates + security redlines GREEN!
+        latest_cfg = self.cfg_mgr.get()
+        if latest_cfg.publishing.auto_publish_after_verify and not latest_cfg.publishing.emergency_stop:
+            self.store.update_ticket(ticket_id, status="verified_pending_approval")
+            self._emit(ticket_id, "auto_publish_trigger", {"message": "7 大门禁全绿且已开启全自动发布，正在执行双轨发布..."})
+            try:
+                pub_res = self.publish_ticket(ticket_id, bump_version=True, publish_release=True, dry_run=False)
+                rel_note = f"\n- **公开 Release**：{pub_res.get('release_url')}" if pub_res.get("release_url") else ""
+                msg = (
+                    f"{answer_md}\n\n---\n**核验与发布结果**：{v_res.get('summary', '')}\n"
+                    f"- **源码提交**：`{str(pub_res.get('source_commit', ''))[:10]}`（版本 `{pub_res.get('new_version', '')}`）{rel_note}"
+                )
+                self.store.add_message(
+                    ticket["session_id"],
+                    "assistant",
+                    msg,
+                    mode="bugfix",
+                    meta={"ticket_id": ticket_id, "status": "published", "publish_result": pub_res},
+                )
+                self._emit(ticket_id, "done", {"status": "published", "publish_result": pub_res})
+                return
+            except Exception as exc:
+                err_s = redactor.redact(str(exc))
+                self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动发布未完成：{err_s}")
+                self._emit(ticket_id, "publish_error", {"error": err_s})
+
+        self.store.update_ticket(ticket_id, status="verified_pending_approval")
+        msg = (
+            f"{answer_md}\n\n---\n**核验通过**：{v_res.get('summary', '')}\n"
+            f"**涉及文件**：{', '.join(f'`{f}`' for f in changed_files)}\n"
+            "已进入 **待发布队列**，管理员审核 Diff 后可一键双轨发布到 GitHub。"
+        )
+        self.store.add_message(
+            ticket["session_id"],
+            "assistant",
+            msg,
+            mode="bugfix",
+            meta={"ticket_id": ticket_id, "status": "verified_pending_approval", "changed_files": changed_files},
+        )
+        self._emit(ticket_id, "done", {"status": "verified_pending_approval", "summary": v_res.get("summary", "")})
+
+    def reverify_ticket(self, ticket_id: str) -> dict[str, Any]:
+        ticket = self.store.get_ticket(ticket_id)
+        if not ticket:
+            raise KeyError(f"工单不存在: {ticket_id}")
+        wt_raw = ticket.get("worktree_path") or ""
+        if not wt_raw or not Path(wt_raw).is_dir():
+            raise RuntimeError("该工单的隔离沙箱目录已清理，无法重新核验。")
+        cfg = self.cfg_mgr.get()
+        wt_dir = Path(wt_raw).resolve()
+        docs_dir = Path(cfg.workspaces.release_repo_dir).resolve() if cfg.workspaces.release_repo_dir else None
+        redactor = OutputRedactor([wt_dir, Path(cfg.workspaces.source_repo_dir).resolve()], enabled=cfg.security.redact_paths)
+        jail = WorkspaceJail(wt_dir, docs_dir if (docs_dir and docs_dir.is_dir()) else None)
+        diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
+        self.store.update_ticket(ticket_id, status="fix_ready_verifying", changed_files=changed_files, diff_text=redactor.redact(diff_text))
+        verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
+        v_res = verifier.verify_worktree(
+            wt_dir,
+            jail,
+            diff_text=diff_text,
+            changed_files=changed_files,
+            redactor=redactor,
+            on_event=lambda et, ep: self._emit(ticket_id, et, ep),
+        )
+        new_status = "verified_pending_approval" if v_res.get("ok") else "verify_failed"
+        self.store.update_ticket(ticket_id, status=new_status, security_audit=v_res.get("security_audit", {}), verify_result=v_res)
+        return v_res
+
+    def publish_ticket(
+        self,
+        ticket_id: str,
+        *,
+        bump_version: bool = True,
+        custom_version: str = "",
+        publish_release: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        with self._publish_lock:
+            ticket = self.store.get_ticket(ticket_id)
+            if not ticket:
+                raise KeyError(f"工单不存在: {ticket_id}")
+            if not (ticket.get("verify_result") or {}).get("ok"):
+                raise RuntimeError("该工单尚未通过全部核验门禁，严禁发布！")
+            wt_raw = ticket.get("worktree_path") or ""
+            if not wt_raw or not Path(wt_raw).is_dir():
+                raise RuntimeError("隔离沙箱目录已不存在，无法发布。")
+            cfg = self.cfg_mgr.get()
+            if not dry_run:
+                self.store.update_ticket(ticket_id, status="publishing")
+            publisher = DualTrackPublisher(cfg)
+            try:
+                res = publisher.publish_ticket(
+                    ticket_id=ticket_id,
+                    title=ticket.get("title") or ticket_id,
+                    root_cause=ticket.get("root_cause") or "",
+                    fix_summary=ticket.get("fix_summary") or "",
+                    worktree_dir=Path(wt_raw),
+                    changed_files=list(ticket.get("changed_files") or []),
+                    bump_version=bump_version,
+                    custom_version=custom_version,
+                    publish_release=publish_release,
+                    dry_run=dry_run,
+                    on_event=lambda et, ep: self._emit(ticket_id, et, ep),
+                )
+            except Exception as exc:
+                if not dry_run:
+                    self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=str(exc)[:500])
+                raise
+            if not dry_run:
+                self.store.update_ticket(ticket_id, status="published", publish_result=res, error_text="")
+                # Clean up worktree after successful publish
+                try:
+                    WorktreeManager(cfg.workspaces.source_repo_dir, self.cfg_mgr.worktrees_dir).remove_worktree(
+                        wt_raw, ticket.get("branch_name") or ""
+                    )
+                    self.store.update_ticket(ticket_id, worktree_path="")
+                except Exception:
+                    pass
+            return res
+
+    def reject_ticket(self, ticket_id: str, reason: str = "") -> dict[str, Any]:
+        ticket = self.store.get_ticket(ticket_id)
+        if not ticket:
+            raise KeyError(f"工单不存在: {ticket_id}")
+        wt_raw = ticket.get("worktree_path") or ""
+        if wt_raw:
+            cfg = self.cfg_mgr.get()
+            if cfg.workspaces.source_repo_dir and Path(cfg.workspaces.source_repo_dir).is_dir():
+                WorktreeManager(cfg.workspaces.source_repo_dir, self.cfg_mgr.worktrees_dir).remove_worktree(
+                    wt_raw, ticket.get("branch_name") or ""
+                )
+        updated = self.store.update_ticket(
+            ticket_id,
+            status="rejected",
+            worktree_path="",
+            error_text=reason.strip() or "管理员已驳回并清理隔离沙箱。",
+        )
+        self._emit(ticket_id, "rejected", {"reason": reason})
+        return updated or {}
+
+    def rollback_ticket(self, ticket_id: str) -> dict[str, Any]:
+        with self._publish_lock:
+            ticket = self.store.get_ticket(ticket_id)
+            if not ticket:
+                raise KeyError(f"工单不存在: {ticket_id}")
+            pub_res = ticket.get("publish_result") or {}
+            sha = str(pub_res.get("source_commit") or "").strip()
+            if not sha:
+                raise RuntimeError("该工单未记录已推送的源码 commit SHA，无法自动回滚。")
+            cfg = self.cfg_mgr.get()
+            rb = DualTrackPublisher(cfg).rollback_commit(sha)
+            merged_pub = dict(pub_res)
+            merged_pub["rollback"] = rb
+            self.store.update_ticket(ticket_id, status="rolled_back", publish_result=merged_pub)
+            self._emit(ticket_id, "rolled_back", rb)
+            return rb
