@@ -29,6 +29,7 @@
   },
   "publishing": {
     "auto_publish_after_verify": false,
+    "ai_review_before_auto_publish": true,
     "emergency_stop": false,
     "source_remote": "origin",
     "source_branch": "main",

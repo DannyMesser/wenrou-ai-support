@@ -804,6 +804,126 @@ class TestSupportAgentService(unittest.TestCase):
         ):
             self.assertIn(expected, event_types)
 
+    def test_auto_publish_after_ai_review_approve_and_reject_guard(self) -> None:
+        # Attach a local bare remote so real git push works in test
+        bare_remote = self.repo_dir.parent / "origin_source.git"
+        subprocess.run(
+            ["git", "init", "--bare", str(bare_remote)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "remote", "add", "origin", str(bare_remote)],
+            cwd=str(self.repo_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            ["git", "push", "-u", "origin", "HEAD:main"],
+            cwd=str(self.repo_dir),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        # Ensure VERSION.txt uses 3-part semver for auto-bump
+        (self.repo_dir / "VERSION.txt").write_text("3.0.5\n", encoding="utf-8")
+        subprocess.run(["git", "add", "VERSION.txt"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "chore: set semver 3.0.5"], cwd=str(self.repo_dir), check=True, capture_output=True)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=str(self.repo_dir), check=True, capture_output=True)
+
+        self.cfg_mgr.update(
+            {
+                "publishing": {
+                    "auto_publish_after_verify": True,
+                    "ai_review_before_auto_publish": True,
+                    "build_installer": False,
+                    "upload_github_release": False,
+                }
+            }
+        )
+
+        # Case 1: Independent AI Reviewer REJECTS -> auto-publish must be blocked!
+        reject_turns = [
+            {
+                "action": "tool_call",
+                "thought": "修复 add_damage",
+                "tool": "edit_file",
+                "args": {
+                    "rel_path": "dev_modules/calc.py",
+                    "old_text": "return a - b",
+                    "new_text": "return a + b",
+                },
+            },
+            {
+                "action": "final",
+                "answer_markdown": "已修改 calc.py。",
+                "root_cause": "符号写反",
+                "fix_summary": "改减为加",
+            },
+            {
+                "approved": False,
+                "risk_level": "high",
+                "review_summary": "检测到额外风险，拦截自动推送。",
+                "issues": ["SIMULATED_HIGH_RISK"],
+            },
+        ]
+        agent_rej = SupportAgentService(
+            self.cfg_mgr,
+            self.store,
+            llm_client=HardenedLLMClient(cli_runner=_make_scripted_agy_runner(reject_turns, [])),
+        )
+        self.agents.append(agent_rej)
+        sub1 = agent_rej.submit_chat(session_id=None, message="修 calc 减法 bug", mode="bugfix")
+        tk1 = _wait_ticket_terminal(self.store, sub1["ticket"]["id"], timeout_s=45.0)
+        self.assertEqual(tk1["status"], "verified_pending_approval")
+        self.assertFalse(tk1["verify_result"]["ai_review"]["approved"])
+        self.assertIn("return a - b", (self.repo_dir / "dev_modules" / "calc.py").read_text(encoding="utf-8"))
+
+        # Case 2: Independent AI Reviewer APPROVES -> auto-publishes & pushes to remote!
+        approve_turns = [
+            {
+                "action": "tool_call",
+                "thought": "修复 add_damage",
+                "tool": "edit_file",
+                "args": {
+                    "rel_path": "dev_modules/calc.py",
+                    "old_text": "return a - b",
+                    "new_text": "return a + b",
+                },
+            },
+            {
+                "action": "final",
+                "answer_markdown": "已修复 add_damage 并通过测试。",
+                "root_cause": "dev_modules/calc.py 将加法错写为减法",
+                "fix_summary": "将 return a - b 改为 return a + b",
+            },
+            {
+                "approved": True,
+                "risk_level": "low",
+                "review_summary": "最小化精准修复，未触碰敏感逻辑，7 门禁全绿，准予自动发布。",
+                "issues": [],
+            },
+        ]
+        agent_ok = SupportAgentService(
+            self.cfg_mgr,
+            self.store,
+            llm_client=HardenedLLMClient(cli_runner=_make_scripted_agy_runner(approve_turns, [])),
+        )
+        self.agents.append(agent_ok)
+        sub2 = agent_ok.submit_chat(session_id=None, message="修 calc 减法 bug 并自动发版", mode="bugfix")
+        tk2 = _wait_ticket_terminal(self.store, sub2["ticket"]["id"], timeout_s=45.0)
+        self.assertEqual(tk2["status"], "published", tk2)
+        self.assertTrue(tk2["verify_result"]["ai_review"]["approved"])
+        self.assertEqual(tk2["publish_result"]["new_version"], "3.0.6")
+        self.assertIn("return a + b", (self.repo_dir / "dev_modules" / "calc.py").read_text(encoding="utf-8"))
+        # Verify remote bare repo received v3.0.6 tag
+        tags_out = subprocess.run(
+            ["git", "tag", "-l"], cwd=str(bare_remote), check=True, capture_output=True, text=True
+        ).stdout
+        self.assertIn("v3.0.6", tags_out)
+
 
 if __name__ == "__main__":
     unittest.main()

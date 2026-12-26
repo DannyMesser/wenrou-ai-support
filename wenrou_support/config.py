@@ -101,6 +101,7 @@ class SecurityConfig:
 @dataclass
 class PublishingConfig:
     auto_publish_after_verify: bool = False
+    ai_review_before_auto_publish: bool = True
     emergency_stop: bool = False
     source_remote: str = "origin"
     source_branch: str = "main"
@@ -162,6 +163,7 @@ class AppConfig:
         )
         pub = PublishingConfig(
             auto_publish_after_verify=bool(pub_raw.get("auto_publish_after_verify", False)),
+            ai_review_before_auto_publish=bool(pub_raw.get("ai_review_before_auto_publish", True)),
             emergency_stop=bool(pub_raw.get("emergency_stop", False)),
             source_remote=str(pub_raw.get("source_remote") or "origin").strip(),
             source_branch=str(pub_raw.get("source_branch") or "main").strip(),

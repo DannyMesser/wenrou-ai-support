@@ -46,6 +46,19 @@ _BUGFIX_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」专属隔离沙�
 """
 
 
+_REVIEW_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」独立自动化代码审核官（Release Gatekeeper）。
+你只负责严格审查已完成 7 大测试门禁的候选补丁是否可安全自动发布到 GitHub。
+硬性审核标准：
+1. 补丁是否真实、最小化、正确地解决了用户报告的《温柔冒险》问题或代码缺陷；
+2. 严禁放行“为凑测试通过而删除/注释原有测试、弱化断言、硬编码绕过”的改动；
+3. 严禁放行任何破坏 100% 只读 DMA 红线、引入可疑网络外联/命令执行后门、修改授权校验/卡密核心或无关大面积重构的改动；
+4. 若补丁逻辑清晰、边界安全、风险可控（low 或 medium），输出 approved=true；若存在明显缺陷、回归风险高或疑似越权/注入，必须输出 approved=false。
+
+你必须且只能输出单个合法 JSON 对象：
+{"approved": true, "risk_level": "low|medium|high", "review_summary": "简明中文审核结论（1-3句）", "issues": []}
+"""
+
+
 class EventBroker:
     """In-memory pub/sub fan-out for live SSE ticket progress streams."""
 
@@ -399,28 +412,70 @@ class SupportAgentService:
         # All 7 gates + security redlines GREEN!
         latest_cfg = self.cfg_mgr.get()
         if latest_cfg.publishing.auto_publish_after_verify and not latest_cfg.publishing.emergency_stop:
-            self.store.update_ticket(ticket_id, status="verified_pending_approval")
-            self._emit(ticket_id, "auto_publish_trigger", {"message": "7 大门禁全绿且已开启全自动发布，正在执行双轨发布..."})
-            try:
-                pub_res = self.publish_ticket(ticket_id, bump_version=True, publish_release=True, dry_run=False)
-                rel_note = f"\n- **公开 Release**：{pub_res.get('release_url')}" if pub_res.get("release_url") else ""
+            review_ok = True
+            ai_review: dict[str, Any] = {"skipped": True, "approved": True, "risk_level": "low", "review_summary": "已按配置跳过独立 AI 复审"}
+            if latest_cfg.publishing.ai_review_before_auto_publish:
+                self._emit(ticket_id, "ai_review_start", {"message": "7 大门禁已全绿，正在启动独立 AI 代码审核官复审 Diff..."})
+                ai_review = self._run_ai_code_review(
+                    cfg=latest_cfg,
+                    user_prompt=ticket["user_prompt"],
+                    root_cause=root_cause,
+                    fix_summary=fix_summary,
+                    changed_files=changed_files,
+                    diff_text=redacted_diff,
+                    verify_summary=str(v_res.get("summary") or ""),
+                    redactor=redactor,
+                )
+                review_ok = bool(ai_review.get("approved"))
+                v_res["ai_review"] = ai_review
+                self.store.update_ticket(ticket_id, verify_result=v_res)
+                self._emit(ticket_id, "ai_review_done", ai_review)
+
+            if review_ok:
+                self.store.update_ticket(ticket_id, status="verified_pending_approval")
+                self._emit(
+                    ticket_id,
+                    "auto_publish_trigger",
+                    {"message": f"AI 独立审核通过（风险={ai_review.get('risk_level', 'low')}），正在全自动执行双轨发布到 GitHub..."},
+                )
+                try:
+                    pub_res = self.publish_ticket(ticket_id, bump_version=True, publish_release=True, dry_run=False)
+                    rel_note = f"\n- **公开 Release 下载**：{pub_res.get('release_url')}" if pub_res.get("release_url") else ""
+                    rev_note = f"\n- **AI 独立审核结论**：通过（{ai_review.get('review_summary', '')}）" if ai_review.get("review_summary") else ""
+                    msg = (
+                        f"{answer_md}\n\n---\n**自动核验与发布完成**：{v_res.get('summary', '')}{rev_note}\n"
+                        f"- **源码提交**：`{str(pub_res.get('source_commit', ''))[:10]}`（版本 `{pub_res.get('new_version', '')}`）{rel_note}"
+                    )
+                    self.store.add_message(
+                        ticket["session_id"],
+                        "assistant",
+                        msg,
+                        mode="bugfix",
+                        meta={"ticket_id": ticket_id, "status": "published", "publish_result": pub_res, "ai_review": ai_review},
+                    )
+                    self._emit(ticket_id, "done", {"status": "published", "publish_result": pub_res, "ai_review": ai_review})
+                    return
+                except Exception as exc:
+                    err_s = redactor.redact(str(exc))
+                    self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动发布未完成：{err_s}")
+                    self._emit(ticket_id, "publish_error", {"error": err_s})
+            else:
+                reason = str(ai_review.get("review_summary") or "独立 AI 审核未放行")
+                self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动审核拦截：{reason}")
                 msg = (
-                    f"{answer_md}\n\n---\n**核验与发布结果**：{v_res.get('summary', '')}\n"
-                    f"- **源码提交**：`{str(pub_res.get('source_commit', ''))[:10]}`（版本 `{pub_res.get('new_version', '')}`）{rel_note}"
+                    f"{answer_md}\n\n---\n**7 大门禁通过，但独立 AI 代码审核未自动放行**：{reason}\n"
+                    f"**涉及文件**：{', '.join(f'`{f}`' for f in changed_files)}\n"
+                    "补丁已安全暂存于待处理队列，未自动推送到 GitHub。"
                 )
                 self.store.add_message(
                     ticket["session_id"],
                     "assistant",
                     msg,
                     mode="bugfix",
-                    meta={"ticket_id": ticket_id, "status": "published", "publish_result": pub_res},
+                    meta={"ticket_id": ticket_id, "status": "verified_pending_approval", "ai_review": ai_review},
                 )
-                self._emit(ticket_id, "done", {"status": "published", "publish_result": pub_res})
+                self._emit(ticket_id, "done", {"status": "verified_pending_approval", "ai_review": ai_review})
                 return
-            except Exception as exc:
-                err_s = redactor.redact(str(exc))
-                self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动发布未完成：{err_s}")
-                self._emit(ticket_id, "publish_error", {"error": err_s})
 
         self.store.update_ticket(ticket_id, status="verified_pending_approval")
         msg = (
@@ -552,3 +607,56 @@ class SupportAgentService:
             self.store.update_ticket(ticket_id, status="rolled_back", publish_result=merged_pub)
             self._emit(ticket_id, "rolled_back", rb)
             return rb
+
+    def _run_ai_code_review(
+        self,
+        *,
+        cfg: AppConfig,
+        user_prompt: str,
+        root_cause: str,
+        fix_summary: str,
+        changed_files: list[str],
+        diff_text: str,
+        verify_summary: str,
+        redactor: OutputRedactor,
+    ) -> dict[str, Any]:
+        """Independent zero-history AI code review gate before hands-free GitHub publishing."""
+        review_input = (
+            f"用户原始反馈：\n{user_prompt[:1500]}\n\n"
+            f"修复引擎根因说明：{root_cause[:600]}\n"
+            f"修复摘要：{fix_summary[:600]}\n"
+            f"7 大门禁核验结果：{verify_summary}\n"
+            f"变更文件列表：{', '.join(changed_files)}\n\n"
+            f"完整 Unified Diff（最多前 12000 字）：\n{diff_text[:12000]}\n\n"
+            "请以独立审核官身份严格审查，输出单个 JSON 对象："
+            '{"approved": true/false, "risk_level": "low|medium|high", "review_summary": "...", "issues": []}'
+        )
+        try:
+            resp = self.llm.chat_json(cfg.ai, _REVIEW_SYSTEM_PROMPT, review_input, conversation_id="")
+            if not resp.ok or not isinstance(resp.parsed, dict):
+                return {
+                    "approved": False,
+                    "risk_level": "high",
+                    "review_summary": redactor.redact(f"独立 AI 审核调用异常，按安全默认拦截：{resp.error or 'non-json'}"),
+                    "issues": ["AI_REVIEW_CALL_FAILED"],
+                }
+            parsed = resp.parsed
+            risk = str(parsed.get("risk_level") or "high").strip().lower()
+            if risk not in ("low", "medium", "high"):
+                risk = "high"
+            approved = bool(parsed.get("approved") is True) and risk in ("low", "medium")
+            issues = parsed.get("issues") if isinstance(parsed.get("issues"), list) else []
+            return {
+                "approved": approved,
+                "risk_level": risk,
+                "review_summary": redactor.redact(str(parsed.get("review_summary") or "").strip()[:400]),
+                "issues": [redactor.redact(str(x))[:200] for x in issues[:8]],
+                "model": resp.model,
+            }
+        except Exception as exc:
+            return {
+                "approved": False,
+                "risk_level": "high",
+                "review_summary": redactor.redact(f"独立 AI 审核发生异常，已安全拦截：{exc}"),
+                "issues": ["AI_REVIEW_EXCEPTION"],
+            }

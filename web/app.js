@@ -380,8 +380,14 @@
         return `门禁阶段：${p.stage || ''}`;
       case 'verify_done':
         return p.summary || (p.ok ? '全部核验门禁通过' : '核验未通过');
+      case 'ai_review_start':
+        return '7 大门禁已全绿，正在启动独立 AI 代码审核官复审 Diff...';
+      case 'ai_review_done':
+        return p.approved
+          ? `独立 AI 审核通过（风险=${p.risk_level || 'low'}）：${p.review_summary || ''}`
+          : `独立 AI 审核拦截（风险=${p.risk_level || 'high'}）：${p.review_summary || ''}`;
       case 'auto_publish_trigger':
-        return '门禁全绿，触发自动双轨发布...';
+        return '门禁与独立 AI 审核全绿，正在全自动双轨发布到 GitHub...';
       case 'publish_step':
         return `发布阶段：${p.stage || ''}`;
       case 'publish_done':
@@ -1040,6 +1046,29 @@
     }
 
     if (Object.keys(vr).length > 0) {
+      if (vr.ai_review && typeof vr.ai_review === 'object' && !vr.ai_review.skipped) {
+        const rev = vr.ai_review;
+        const revOk = Boolean(rev.approved);
+        const revCls = revOk ? 'audit-pass' : 'audit-fail';
+        const revIssues = Array.isArray(rev.issues) ? rev.issues : [];
+        const revTitle = revOk
+          ? `独立 AI 代码审核通过（风险等级：${rev.risk_level || 'low'}）`
+          : `独立 AI 代码审核拦截（风险等级：${rev.risk_level || 'high'}）`;
+        const issueList = revIssues.length
+          ? `<ul style="margin:6px 0 0;padding-left:18px;width:100%;">${revIssues.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>`
+          : '';
+        html += `
+          <section class="detail-section">
+            <h4>独立 AI 自动代码审核</h4>
+            <div class="audit-banner ${revCls}">
+              <strong>${escapeHtml(revTitle)}</strong>
+              ${rev.review_summary ? `<div style="margin-top:4px;width:100%;">${escapeHtml(rev.review_summary)}</div>` : ''}
+              ${issueList}
+            </div>
+          </section>
+        `;
+      }
+
       const gates = Array.isArray(vr.gates) ? vr.gates : [];
       const gateRows = gates.length
         ? gates
