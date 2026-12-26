@@ -1550,6 +1550,21 @@
     applyTheme(readStorage(STORAGE_KEYS.theme, 'graphite'));
     state.accessCode = readStorage(STORAGE_KEYS.accessCode, '');
     state.adminToken = readStorage(STORAGE_KEYS.adminToken, '');
+    try {
+      const urlParams = new URLSearchParams(window.location.search);
+      const urlCode = (urlParams.get('code') || urlParams.get('access_code') || '').trim();
+      if (urlCode) {
+        state.accessCode = urlCode;
+        writeStorage(STORAGE_KEYS.accessCode, urlCode);
+        urlParams.delete('code');
+        urlParams.delete('access_code');
+        const cleanQs = urlParams.toString();
+        const cleanUrl = window.location.pathname + (cleanQs ? `?${cleanQs}` : '') + window.location.hash;
+        window.history.replaceState({}, '', cleanUrl);
+      }
+    } catch {
+      // Ignore URL parsing errors
+    }
     state.mode = readStorage(STORAGE_KEYS.mode, 'qa') === 'bugfix' ? 'bugfix' : 'qa';
     state.activeTab = readStorage(STORAGE_KEYS.activeTab, 'chat');
 
