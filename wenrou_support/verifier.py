@@ -207,71 +207,87 @@ class ReleaseVerifier:
         changed_files: list[str],
         source_repo_dir: Path | None,
         env: dict[str, str],
-    ) -> tuple[bool, list[str]]:
+    ) -> tuple[bool, list[str], str]:
         """Verify whether Gate 1 failures already exist identically on clean source_repo_dir (zero new regressions)."""
         if source_repo_dir is None or not source_repo_dir.is_dir():
-            return False, []
+            return False, [], "no_source_repo_dir"
         # Slice only Gate 1 output before Gate 2 starts
         g1_end = combined_output.find("=== [Gate 2:")
         g1_text = combined_output[:g1_end] if g1_end != -1 else combined_output
         wt_failures = parse_unittest_failures(g1_text)
         if not wt_failures:
-            return False, []
+            return False, [], "no_parsed_gate1_failures"
 
         # Any failure inside a file touched by this ticket is NEVER pre-existing -> hard fail!
         touched_mods = {
             Path(f).stem for f in changed_files if f.replace("\\", "/").startswith("tests/") and f.endswith(".py")
         }
-        if any(mod in touched_mods for mod in wt_failures):
-            return False, []
+        touched_hit = [mod for mod in wt_failures if mod in touched_mods]
+        if touched_hit:
+            return False, [], f"touched_test_failed:{','.join(sorted(touched_hit))}"
 
-        # Run ONLY the specific failing modules on clean source_repo_dir first (fast path);
-        # fall back to HEAD-SHA-cached full Gate 1 discover for order-dependent legacy failures.
+        def _extract_failure_block(qid: str) -> str:
+            pos = g1_text.find(f"({qid})")
+            if pos == -1:
+                return ""
+            sep = g1_text.find("\n======================================================================", pos + 1)
+            end_run = g1_text.find("\n----------------------------------------------------------------------\nRan ", pos + 1)
+            candidates = [x for x in (sep, end_run) if x != -1]
+            end_pos = min(candidates) if candidates else min(len(g1_text), pos + 8000)
+            return g1_text[pos : min(end_pos, pos + 8000)]
+
         base_env = dict(env)
         base_env["PYTHONPATH"] = str(source_repo_dir)
         touched_names = {Path(f).name for f in changed_files}
+
+        # When >4 modules fail, go straight to HEAD-SHA-cached full discover (faster & matches exact execution order);
+        # otherwise check individual failing modules first with fallback to full discover.
         full_base_cache: dict[str, set[str]] | None = None
+        if len(wt_failures) > 4:
+            full_base_cache = self._get_full_gate1_baseline(source_repo_dir, env)
+
         preexisting: list[str] = []
         for mod, wt_ids in sorted(wt_failures.items()):
             mod_file = source_repo_dir / "tests" / f"{mod}.py"
             if not mod_file.is_file():
-                return False, []
-            r = subprocess.run(
-                [self.python_executable, "-m", "unittest", "discover", "-s", str(mod_file.parent), "-p", mod_file.name],
-                cwd=str(source_repo_dir),
-                env=base_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=90,
-                creationflags=_popen_flags(),
-            )
-            base_ids = parse_unittest_failures(r.stdout or "").get(mod, set())
+                return False, [], f"missing_source_test_file:{mod}"
+            if full_base_cache is not None:
+                base_ids = full_base_cache.get(mod, set())
+            else:
+                r = subprocess.run(
+                    [self.python_executable, "-m", "unittest", "discover", "-s", str(mod_file.parent), "-p", mod_file.name],
+                    cwd=str(source_repo_dir),
+                    env=base_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=90,
+                    creationflags=_popen_flags(),
+                )
+                base_ids = parse_unittest_failures(r.stdout or "").get(mod, set())
             missing_ids = wt_ids - base_ids
             if missing_ids:
-                # 1) Check sandbox-jailed out-of-repo sibling imports (e.g. card_issuer / kvm_mem_rpc_server / REFERENCE_MISSING)
                 still_missing: set[str] = set()
                 for qid in sorted(missing_ids):
-                    pos = g1_text.find(f"({qid})")
-                    blk = g1_text[pos : pos + 2000] if pos != -1 else ""
+                    blk = _extract_failure_block(qid)
                     has_ext_tok = any(tok in blk for tok in _SANDBOX_EXTERNAL_TOKENS)
                     touches_changed = any(name in blk for name in touched_names)
                     if has_ext_tok and not touches_changed:
                         preexisting.append(f"{qid} [sandbox-external]")
                     else:
                         still_missing.add(qid)
-                # 2) For order-dependent legacy tests that pass alone but fail identically in full discover on clean HEAD
                 if still_missing:
                     if full_base_cache is None:
-                        full_base_cache = self._get_full_gate1_baseline(source_repo_dir, base_env)
+                        full_base_cache = self._get_full_gate1_baseline(source_repo_dir, env)
                     full_mod_ids = full_base_cache.get(mod, set())
-                    if not still_missing.issubset(full_mod_ids):
-                        return False, []
+                    unresolved = still_missing - full_mod_ids
+                    if unresolved:
+                        return False, [], f"new_regression:{mod}:{','.join(sorted(unresolved)[:3])}"
                     preexisting.extend(f"{qid} [full-suite-baseline]" for qid in sorted(still_missing))
             preexisting.extend(sorted(wt_ids & base_ids))
-        return True, preexisting
+        return True, preexisting, "ok"
 
     def _check_preexisting_subsystem_gate(
         self,
@@ -509,6 +525,7 @@ class ReleaseVerifier:
         passed_gates = sum(1 for g in gates if g["passed"])
         total_gates = len(gates)
         preexisting_failures: list[str] = []
+        baseline_diff_note = ""
 
         # Baseline-aware differential check:
         # Packaging gates (Gate 7a/7b) are NEVER waived. For Gates 1..5, verify every failing
@@ -526,7 +543,7 @@ class ReleaseVerifier:
                 gate_notes: dict[int, str] = {}
                 for idx, fg in enumerate(failed_gates):
                     if "Gate 1:" in fg["name"]:
-                        ok_g, pre_g = self._check_preexisting_gate1_failures(
+                        ok_g, pre_g, why_g = self._check_preexisting_gate1_failures(
                             combined_output=combined,
                             changed_files=changed_files,
                             source_repo_dir=source_repo_dir,
@@ -540,8 +557,10 @@ class ReleaseVerifier:
                             source_repo_dir=source_repo_dir,
                             env=env,
                         )
+                        why_g = "ok" if ok_g else f"subsystem_mismatch:{fg['name']}"
                     if not (ok_g and pre_g):
                         all_gates_baseline_ok = False
+                        baseline_diff_note = why_g
                         break
                     collected_pre.extend(pre_g)
                     gate_notes[idx] = f"zero_new_regressions ({len(pre_g)} pre-existing on HEAD)"
@@ -551,6 +570,7 @@ class ReleaseVerifier:
                         fg["note"] = gate_notes[idx]
                     preexisting_failures = collected_pre
                     passed_gates = sum(1 for g in gates if g["passed"])
+                    baseline_diff_note = "zero_new_regressions"
 
         ok = (passed_gates == total_gates) and total_gates > 0 and (rc == 0 or bool(preexisting_failures))
         dt = round(time.perf_counter() - t0, 2)
@@ -572,6 +592,7 @@ class ReleaseVerifier:
             "passed_gates": passed_gates,
             "total_gates": total_gates,
             "preexisting_baseline_failures": preexisting_failures,
+            "baseline_diff_note": baseline_diff_note,
             "returncode": rc,
             "duration_s": dt,
             "log_tail": redact(combined[-24000:]),
