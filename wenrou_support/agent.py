@@ -187,13 +187,17 @@ class SupportAgentService:
         while not self._stop_watchdog.wait(30.0):
             try:
                 cfg = self.cfg_mgr.get()
-                stale_limit_s = max(float(cfg.ai.timeout_s) + 150.0, 450.0)
+                ai_stale_limit_s = max(float(cfg.ai.timeout_s) + 150.0, 450.0)
+                verify_stale_limit_s = max(float(cfg.publishing.verify_timeout_s) + 240.0, 780.0)
                 now = time.time()
                 for st in ("queued", "running", "fix_ready_verifying"):
+                    stale_limit_s = verify_stale_limit_s if st == "fix_ready_verifying" else ai_stale_limit_s
                     for tk in self.store.list_tickets(status=st, limit=30):
                         tid = tk["id"]
-                        evs = self.store.get_events(tid, limit=300)
-                        last_ts = float(evs[-1]["created_at"]) if evs else float(tk.get("updated_at") or tk.get("created_at") or now)
+                        evs = self.store.get_events(tid, limit=1000)
+                        ev_ts = float(evs[-1]["created_at"]) if evs else 0.0
+                        tk_ts = float(tk.get("updated_at") or tk.get("created_at") or 0.0)
+                        last_ts = max(ev_ts, tk_ts) or now
                         with self._active_lock:
                             is_tracked = tid in self._active_tickets
                             sess = self._active_sessions.get(tid)
@@ -793,55 +797,62 @@ class SupportAgentService:
         wt_raw = ticket.get("worktree_path") or ""
         if not wt_raw or not Path(wt_raw).is_dir():
             raise RuntimeError("该工单的隔离沙箱目录已清理，无法重新核验。")
-        cfg = self.cfg_mgr.get()
-        wt_dir = Path(wt_raw).resolve()
-        src_dir = Path(cfg.workspaces.source_repo_dir).resolve()
-        docs_dir = Path(cfg.workspaces.release_repo_dir).resolve() if cfg.workspaces.release_repo_dir else None
-        WorktreeManager.sync_worktree_runtime_assets(wt_dir, src_dir)
-        redactor = OutputRedactor([wt_dir, src_dir], enabled=cfg.security.redact_paths)
-        jail = WorkspaceJail(wt_dir, docs_dir if (docs_dir and docs_dir.is_dir()) else None)
-        diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
-        redacted_diff = redactor.redact(diff_text)
-        self.store.update_ticket(ticket_id, status="fix_ready_verifying", changed_files=changed_files, diff_text=redacted_diff)
-        verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
-        v_res = verifier.verify_worktree(
-            wt_dir,
-            jail,
-            diff_text=diff_text,
-            changed_files=changed_files,
-            source_repo_dir=src_dir,
-            redactor=redactor,
-            on_event=lambda et, ep: self._emit(ticket_id, et, ep),
-        )
-        if not v_res.get("ok"):
+        with self._active_lock:
+            self._cancelled.discard(ticket_id)
+            self._active_tickets[ticket_id] = time.time()
+        try:
+            cfg = self.cfg_mgr.get()
+            wt_dir = Path(wt_raw).resolve()
+            src_dir = Path(cfg.workspaces.source_repo_dir).resolve()
+            docs_dir = Path(cfg.workspaces.release_repo_dir).resolve() if cfg.workspaces.release_repo_dir else None
+            WorktreeManager.sync_worktree_runtime_assets(wt_dir, src_dir)
+            redactor = OutputRedactor([wt_dir, src_dir], enabled=cfg.security.redact_paths)
+            jail = WorkspaceJail(wt_dir, docs_dir if (docs_dir and docs_dir.is_dir()) else None)
+            diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
+            redacted_diff = redactor.redact(diff_text)
+            self.store.update_ticket(ticket_id, status="fix_ready_verifying", changed_files=changed_files, diff_text=redacted_diff)
+            verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
+            v_res = verifier.verify_worktree(
+                wt_dir,
+                jail,
+                diff_text=diff_text,
+                changed_files=changed_files,
+                source_repo_dir=src_dir,
+                redactor=redactor,
+                on_event=lambda et, ep: self._emit(ticket_id, et, ep),
+            )
+            if not v_res.get("ok"):
+                self.store.update_ticket(
+                    ticket_id,
+                    status="verify_failed",
+                    security_audit=v_res.get("security_audit", {}),
+                    verify_result=v_res,
+                    error_text="",
+                )
+                v_res["final_status"] = "verify_failed"
+                return v_res
             self.store.update_ticket(
                 ticket_id,
-                status="verify_failed",
                 security_audit=v_res.get("security_audit", {}),
                 verify_result=v_res,
                 error_text="",
             )
-            v_res["final_status"] = "verify_failed"
-            return v_res
-        self.store.update_ticket(
-            ticket_id,
-            security_audit=v_res.get("security_audit", {}),
-            verify_result=v_res,
-            error_text="",
-        )
-        return self._handle_verified_ticket(
-            ticket_id=ticket_id,
-            ticket=ticket,
-            answer_md=str(ticket.get("answer_markdown") or ticket.get("fix_summary") or f"工单 {ticket_id} 重新核验通过。"),
-            root_cause=str(ticket.get("root_cause") or ""),
-            fix_summary=str(ticket.get("fix_summary") or ""),
-            changed_files=changed_files,
-            redacted_diff=redacted_diff,
-            v_res=v_res,
-            redactor=redactor,
-            allow_auto_publish=auto_publish_if_enabled,
-            post_chat_message=auto_publish_if_enabled,
-        )
+            return self._handle_verified_ticket(
+                ticket_id=ticket_id,
+                ticket=ticket,
+                answer_md=str(ticket.get("answer_markdown") or ticket.get("fix_summary") or f"工单 {ticket_id} 重新核验通过。"),
+                root_cause=str(ticket.get("root_cause") or ""),
+                fix_summary=str(ticket.get("fix_summary") or ""),
+                changed_files=changed_files,
+                redacted_diff=redacted_diff,
+                v_res=v_res,
+                redactor=redactor,
+                allow_auto_publish=auto_publish_if_enabled,
+                post_chat_message=auto_publish_if_enabled,
+            )
+        finally:
+            with self._active_lock:
+                self._active_tickets.pop(ticket_id, None)
 
     def publish_ticket(
         self,

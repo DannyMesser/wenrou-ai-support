@@ -72,9 +72,50 @@ def _popen_flags() -> int:
 class ReleaseVerifier:
     """Runs security diff audit, syntax pre-check, and WenRou's full 7-gate suite."""
 
+    _FULL_GATE1_BASELINE_CACHE: dict[tuple[str, str], dict[str, set[str]]] = {}
+
     def __init__(self, python_executable: str, *, timeout_s: int = 420) -> None:
         self.python_executable = python_executable
         self.timeout_s = max(30, int(timeout_s))
+
+    def _get_full_gate1_baseline(self, source_repo_dir: Path, base_env: dict[str, str]) -> dict[str, set[str]]:
+        """Run full Gate 1 unittest discover on clean source_repo_dir once per HEAD commit SHA (catches order-dependent baseline failures)."""
+        head_sha = ""
+        try:
+            hr = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(source_repo_dir),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                creationflags=_popen_flags(),
+            )
+            if hr.returncode == 0:
+                head_sha = (hr.stdout or "").strip()
+        except Exception:
+            head_sha = ""
+        cache_key = (str(source_repo_dir), head_sha)
+        if head_sha and cache_key in self._FULL_GATE1_BASELINE_CACHE:
+            return self._FULL_GATE1_BASELINE_CACHE[cache_key]
+        r = subprocess.run(
+            [self.python_executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+            cwd=str(source_repo_dir),
+            env=base_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(180, self.timeout_s),
+            creationflags=_popen_flags(),
+        )
+        parsed = parse_unittest_failures(r.stdout or "")
+        if head_sha:
+            self._FULL_GATE1_BASELINE_CACHE[cache_key] = parsed
+        return parsed
 
     def _syntax_precheck(
         self,
@@ -184,10 +225,12 @@ class ReleaseVerifier:
         if any(mod in touched_mods for mod in wt_failures):
             return False, []
 
-        # Run ONLY the specific failing modules on clean source_repo_dir
+        # Run ONLY the specific failing modules on clean source_repo_dir first (fast path);
+        # fall back to HEAD-SHA-cached full Gate 1 discover for order-dependent legacy failures.
         base_env = dict(env)
         base_env["PYTHONPATH"] = str(source_repo_dir)
         touched_names = {Path(f).name for f in changed_files}
+        full_base_cache: dict[str, set[str]] | None = None
         preexisting: list[str] = []
         for mod, wt_ids in sorted(wt_failures.items()):
             mod_file = source_repo_dir / "tests" / f"{mod}.py"
@@ -197,31 +240,36 @@ class ReleaseVerifier:
                 [self.python_executable, "-m", "unittest", "discover", "-s", str(mod_file.parent), "-p", mod_file.name],
                 cwd=str(source_repo_dir),
                 env=base_env,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=90,
                 creationflags=_popen_flags(),
             )
-            base_out = (r.stdout or "") + "\n" + (r.stderr or "")
-            base_ids = parse_unittest_failures(base_out).get(mod, set())
+            base_ids = parse_unittest_failures(r.stdout or "").get(mod, set())
             missing_ids = wt_ids - base_ids
             if missing_ids:
-                # Check if remaining failures are strictly sandbox-jailed out-of-repo sibling imports
-                # (e.g. legacy tests importing external sibling dirs outside WenRou workspace jail)
-                all_sandbox_ext = True
+                # 1) Check sandbox-jailed out-of-repo sibling imports (e.g. card_issuer / kvm_mem_rpc_server / REFERENCE_MISSING)
+                still_missing: set[str] = set()
                 for qid in sorted(missing_ids):
                     pos = g1_text.find(f"({qid})")
                     blk = g1_text[pos : pos + 2000] if pos != -1 else ""
                     has_ext_tok = any(tok in blk for tok in _SANDBOX_EXTERNAL_TOKENS)
                     touches_changed = any(name in blk for name in touched_names)
-                    if not (has_ext_tok and not touches_changed):
-                        all_sandbox_ext = False
-                        break
-                if not all_sandbox_ext:
-                    return False, []
-                preexisting.extend(f"{qid} [sandbox-external]" for qid in sorted(missing_ids))
+                    if has_ext_tok and not touches_changed:
+                        preexisting.append(f"{qid} [sandbox-external]")
+                    else:
+                        still_missing.add(qid)
+                # 2) For order-dependent legacy tests that pass alone but fail identically in full discover on clean HEAD
+                if still_missing:
+                    if full_base_cache is None:
+                        full_base_cache = self._get_full_gate1_baseline(source_repo_dir, base_env)
+                    full_mod_ids = full_base_cache.get(mod, set())
+                    if not still_missing.issubset(full_mod_ids):
+                        return False, []
+                    preexisting.extend(f"{qid} [full-suite-baseline]" for qid in sorted(still_missing))
             preexisting.extend(sorted(wt_ids & base_ids))
         return True, preexisting
 
