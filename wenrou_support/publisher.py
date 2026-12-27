@@ -107,6 +107,102 @@ def _update_release_readme(readme_path: Path, old_ver: str, new_ver: str, sha256
     readme_path.write_text(text, encoding="utf-8")
 
 
+def _ff_sync_repo(repo_dir: Path, remote: str, branch: str) -> None:
+    """Fast-forward a clean local repo against remote/branch before pushing."""
+    st = _run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=repo_dir, timeout_s=20)
+    if st.returncode != 0 or (st.stdout or "").strip():
+        return
+    ft = _run(["git", "fetch", remote, branch], cwd=repo_dir, timeout_s=60)
+    if ft.returncode == 0:
+        _run(["git", "merge", "--ff-only", "FETCH_HEAD"], cwd=repo_dir, timeout_s=30)
+
+
+def _update_latest_json(
+    latest_path: Path,
+    *,
+    new_ver: str,
+    tag_name: str,
+    release_slug: str,
+    prefix: str,
+    title: str,
+    fix_summary: str,
+    root_cause: str,
+    exe_path: Path | None,
+    sha_hex: str,
+    patch_exe_path: Path | None,
+    patch_sha_hex: str,
+) -> None:
+    """Update v3.0.8+ jsDelivr auto-updater manifest (latest.json, schema=1)."""
+    prev: dict[str, Any] = {}
+    if latest_path.is_file():
+        try:
+            loaded = json.loads(latest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev = loaded
+        except Exception:
+            prev = {}
+
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    rel_url = f"https://github.com/{release_slug}/releases/tag/{tag_name}" if release_slug else ""
+    dl_base = f"https://github.com/{release_slug}/releases/download/{tag_name}" if release_slug else ""
+    fix_line = fix_summary or title or f"自动修复并经 7 门禁核验通过（v{new_ver}）"
+    rc_line = f"根因定位：{root_cause}" if root_cause else ""
+    fixes = [fix_line] + ([rc_line] if rc_line else [])
+
+    full_name = f"{prefix}-{new_ver}-Setup.exe"
+    patch_name = f"{prefix}-{new_ver}-Patch.exe"
+    full_size = exe_path.stat().st_size if (exe_path and exe_path.is_file()) else 0
+    patch_size = patch_exe_path.stat().st_size if (patch_exe_path and patch_exe_path.is_file()) else 0
+
+    notes_lines = [
+        f"## 温柔冒险 {new_ver}",
+        "",
+        "> **完全免费使用，仅限学习交流，严禁传播、商用或倒卖。**",
+        "",
+        "### 🔧 问题修复与核验",
+        f"- {fix_line}",
+    ]
+    if rc_line:
+        notes_lines.append(f"- {rc_line}")
+    if sha_hex or patch_sha_hex:
+        notes_lines.extend(["", "### 文件校验（SHA-256）", "```text"])
+        if patch_sha_hex:
+            notes_lines.append(f"{patch_sha_hex}  {patch_name}")
+        if sha_hex:
+            notes_lines.append(f"{sha_hex}  {full_name}")
+        notes_lines.append("```")
+
+    manifest: dict[str, Any] = {
+        "schema": int(prev.get("schema") or 1),
+        "version": new_ver,
+        "tag": tag_name,
+        "name": f"温柔冒险 {tag_name}",
+        "published_at": now_iso,
+        "release_url": rel_url,
+        "min_patch_from": str(prev.get("min_patch_from") or "3.0.0"),
+        "features": [],
+        "fixes": fixes,
+        "notes": "\n".join(notes_lines) + "\n",
+    }
+    if patch_exe_path and patch_exe_path.is_file() and patch_sha_hex:
+        manifest["patch"] = {
+            "name": patch_name,
+            "size": patch_size,
+            "sha256": patch_sha_hex,
+            "url": f"{dl_base}/{patch_name}" if dl_base else "",
+            "mirror_urls": list((prev.get("patch") or {}).get("mirror_urls") or []),
+        }
+    if exe_path and exe_path.is_file() and sha_hex:
+        manifest["full"] = {
+            "name": full_name,
+            "size": full_size,
+            "sha256": sha_hex,
+            "url": f"{dl_base}/{full_name}" if dl_base else "",
+            "mirror_urls": list((prev.get("full") or {}).get("mirror_urls") or []),
+        }
+    latest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def _github_api_json(
     method: str,
     url: str,
@@ -216,6 +312,8 @@ class DualTrackPublisher:
             raise RuntimeError("终审安全红线拦截：" + "; ".join(audit.get("violations", [])))
 
         self._assert_clean_tracked_source(source_dir)
+        if not dry_run:
+            _ff_sync_repo(source_dir, pub.source_remote, pub.source_branch)
 
         ver_file = source_dir / "VERSION.txt"
         old_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else ""
@@ -305,20 +403,23 @@ class DualTrackPublisher:
             "installer_sha256": "",
         }
 
-        # Track 2: Public release repo + Inno Setup installer + GitHub Release assets
+        # Track 2: Public release repo + Inno Setup Full & Patch installers + GitHub Release assets + latest.json
         if publish_release and new_ver:
             exe_path: Path | None = None
             sums_path: Path | None = None
             sha_hex = ""
+            patch_exe_path: Path | None = None
+            patch_sums_path: Path | None = None
+            patch_sha_hex = ""
+            py_exe = self.cfg.workspaces.resolved_python()
+            out_dir = self.cfg.workspaces.resolved_installer_output_dir()
             installer_script = source_dir / "installer" / "build_installer.py"
             if pub.build_installer and installer_script.is_file():
-                emit("publish_step", {"stage": "build_installer", "message": f"正在使用 Inno Setup 6 构建温柔冒险 {new_ver} 安装包..."})
-                py_exe = self.cfg.workspaces.resolved_python()
+                emit("publish_step", {"stage": "build_installer", "message": f"正在使用 Inno Setup 6 构建温柔冒险 {new_ver} 全量安装包..."})
                 bld = _run([py_exe, str(installer_script)], cwd=source_dir, timeout_s=600)
                 if bld.returncode != 0:
                     result["release_warning"] = f"安装包构建失败（源码已安全推送）：{redactor.redact((bld.stderr or bld.stdout)[-500:])}"
                     return result
-                out_dir = self.cfg.workspaces.resolved_installer_output_dir()
                 cand_exe = out_dir / f"温柔冒险-{new_ver}-Setup.exe"
                 cand_sums = out_dir / f"温柔冒险-{new_ver}-SHA256SUMS.txt"
                 if cand_exe.is_file():
@@ -328,28 +429,21 @@ class DualTrackPublisher:
                 if cand_sums.is_file():
                     sums_path = cand_sums
 
-            rel_dir_raw = (self.cfg.workspaces.release_repo_dir or "").strip()
-            if rel_dir_raw and Path(rel_dir_raw).is_dir() and (Path(rel_dir_raw) / ".git").exists():
-                rel_dir = Path(rel_dir_raw).resolve()
-                emit("publish_step", {"stage": "update_release_repo", "message": f"正在更新公开文档/校验仓 {pub.release_repo_slug}..."})
-                rel_cl = rel_dir / "CHANGELOG.md"
-                rel_entry = (
-                    f"## v{new_ver} ({today})\n\n"
-                    f"- **{title or '用户反馈缺陷修复'}**：{fix_summary or root_cause or '修复已知问题并通过全部 7 项发布质量门禁校验。'}\n"
-                    f"- **发行说明**：安装包与 SHA-256 校验值见 "
-                    f"[Releases · v{new_ver}](https://github.com/{pub.release_repo_slug}/releases/tag/v{new_ver})。\n"
-                )
-                _prepend_changelog(rel_cl, rel_entry)
-                if old_ver and new_ver != old_ver:
-                    _update_release_readme(rel_dir / "README.md", old_ver, new_ver, sha_hex)
-                if sums_path and sums_path.is_file():
-                    shutil.copy2(sums_path, rel_dir / sums_path.name)
-                _run(["git", "add", "-A"], cwd=rel_dir)
-                _run(["git", "commit", "-m", f"docs: release 温柔冒险 {new_ver} ({title or ticket_id})"], cwd=rel_dir)
-                rp = _run(["git", "push", pub.release_remote, f"HEAD:{pub.release_branch}"], cwd=rel_dir, timeout_s=120)
-                if rp.returncode != 0:
-                    result["release_warning"] = f"公开文档仓推送失败：{redactor.redact((rp.stderr or rp.stdout)[:300])}"
+                patch_script = source_dir / "installer" / "build_patch.py"
+                if patch_script.is_file():
+                    emit("publish_step", {"stage": "build_patch", "message": f"正在构建温柔冒险 {new_ver} 轻量增量补丁包..."})
+                    pbld = _run([py_exe, str(patch_script), "--patch-tag", new_ver], cwd=source_dir, timeout_s=300)
+                    if pbld.returncode == 0:
+                        cand_pexe = out_dir / f"温柔冒险-{new_ver}-Patch.exe"
+                        cand_psums = out_dir / f"温柔冒险-{new_ver}-Patch-SHA256SUMS.txt"
+                        if cand_pexe.is_file():
+                            patch_exe_path = cand_pexe
+                            patch_sha_hex = _sha256_file(patch_exe_path)
+                            result["patch_sha256"] = patch_sha_hex
+                        if cand_psums.is_file():
+                            patch_sums_path = cand_psums
 
+            # Upload GitHub Release assets BEFORE pushing latest.json so in-app auto-updater never hits 404
             if pub.upload_github_release and pub.release_repo_slug and tag_name:
                 token = _read_github_token_via_git_credential(source_dir)
                 if token:
@@ -359,7 +453,8 @@ class DualTrackPublisher:
                         f"## 温柔冒险 {new_ver}\n\n"
                         f"- **修复内容**：{fix_summary or title}\n"
                         f"- **根因摘要**：{root_cause or '详见更新日志'}\n"
-                        + (f"- **安装包 SHA-256**：`{sha_hex}`\n" if sha_hex else "")
+                        + (f"- **增量补丁 SHA-256**：`{patch_sha_hex}`\n" if patch_sha_hex else "")
+                        + (f"- **全量包 SHA-256**：`{sha_hex}`\n" if sha_hex else "")
                         + "\n> 完全免费使用，仅限学习交流，禁止传播。\n"
                     )
                     rel_obj = _github_api_json(
@@ -378,18 +473,59 @@ class DualTrackPublisher:
                     upload_tpl = str(rel_obj.get("upload_url") or "")
                     result["release_url"] = str(rel_obj.get("html_url") or "")
                     uploaded: list[str] = []
-                    if upload_tpl and exe_path and exe_path.is_file():
-                        asset_exe = f"{pub.release_asset_prefix}-{new_ver}-Setup.exe"
-                        _github_upload_asset(upload_tpl, asset_exe, exe_path, token)
-                        uploaded.append(asset_exe)
-                    if upload_tpl and sums_path and sums_path.is_file():
-                        asset_sums = f"{pub.release_asset_prefix}-{new_ver}-SHA256SUMS.txt"
-                        _github_upload_asset(upload_tpl, asset_sums, sums_path, token)
-                        uploaded.append(asset_sums)
+                    for local_file, asset_name in (
+                        (exe_path, f"{pub.release_asset_prefix}-{new_ver}-Setup.exe"),
+                        (sums_path, f"{pub.release_asset_prefix}-{new_ver}-SHA256SUMS.txt"),
+                        (patch_exe_path, f"{pub.release_asset_prefix}-{new_ver}-Patch.exe"),
+                        (patch_sums_path, f"{pub.release_asset_prefix}-{new_ver}-Patch-SHA256SUMS.txt"),
+                    ):
+                        if upload_tpl and local_file and local_file.is_file():
+                            _github_upload_asset(upload_tpl, asset_name, local_file, token)
+                            uploaded.append(asset_name)
                     result["uploaded_assets"] = uploaded
                     result["release_published"] = True
                 else:
                     result["release_warning"] = "未检测到 GitHub API 凭证，已跳过 Release 资产上传（源码与文档已推送）。"
+
+            rel_dir_raw = (self.cfg.workspaces.release_repo_dir or "").strip()
+            if rel_dir_raw and Path(rel_dir_raw).is_dir() and (Path(rel_dir_raw) / ".git").exists():
+                rel_dir = Path(rel_dir_raw).resolve()
+                emit("publish_step", {"stage": "update_release_repo", "message": f"正在同步并更新公开分发仓 {pub.release_repo_slug}（含 latest.json 自动更新清单）..."})
+                _ff_sync_repo(rel_dir, pub.release_remote, pub.release_branch)
+                rel_cl = rel_dir / "CHANGELOG.md"
+                rel_entry = (
+                    f"## v{new_ver} ({today})\n\n"
+                    f"- **{title or '用户反馈缺陷修复'}**：{fix_summary or root_cause or '修复已知问题并通过全部 7 项发布质量门禁校验。'}\n"
+                    f"- **发行说明**：安装包与 SHA-256 校验值见 "
+                    f"[Releases · v{new_ver}](https://github.com/{pub.release_repo_slug}/releases/tag/v{new_ver})。\n"
+                )
+                _prepend_changelog(rel_cl, rel_entry)
+                if old_ver and new_ver != old_ver:
+                    _update_release_readme(rel_dir / "README.md", old_ver, new_ver, sha_hex)
+                for sp in (sums_path, patch_sums_path):
+                    if sp and sp.is_file():
+                        shutil.copy2(sp, rel_dir / sp.name)
+                latest_file = rel_dir / "latest.json"
+                if latest_file.is_file() or (exe_path and sha_hex) or (patch_exe_path and patch_sha_hex):
+                    _update_latest_json(
+                        latest_file,
+                        new_ver=new_ver,
+                        tag_name=tag_name or f"v{new_ver}",
+                        release_slug=pub.release_repo_slug,
+                        prefix=pub.release_asset_prefix,
+                        title=title,
+                        fix_summary=fix_summary,
+                        root_cause=root_cause,
+                        exe_path=exe_path,
+                        sha_hex=sha_hex,
+                        patch_exe_path=patch_exe_path,
+                        patch_sha_hex=patch_sha_hex,
+                    )
+                _run(["git", "add", "-A"], cwd=rel_dir)
+                _run(["git", "commit", "-m", f"docs: release 温柔冒险 {new_ver} ({title or ticket_id})"], cwd=rel_dir)
+                rp = _run(["git", "push", pub.release_remote, f"HEAD:{pub.release_branch}"], cwd=rel_dir, timeout_s=120)
+                if rp.returncode != 0:
+                    result["release_warning"] = f"公开文档仓推送失败：{redactor.redact((rp.stderr or rp.stdout)[:300])}"
 
         emit("publish_done", result)
         return result
