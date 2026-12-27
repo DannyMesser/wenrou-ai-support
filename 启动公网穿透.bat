@@ -3,12 +3,12 @@ chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
 
-set "PY_BIN="
-if exist "%USERPROFILE%\miniforge3\python.exe" set "PY_BIN=%USERPROFILE%\miniforge3\python.exe"
-if "%PY_BIN%"=="" (
-  where py >nul 2>&1 && set "PY_BIN=py -3.12"
+set "PYW_BIN="
+if exist "%USERPROFILE%\miniforge3\pythonw.exe" set "PYW_BIN=%USERPROFILE%\miniforge3\pythonw.exe"
+if "%PYW_BIN%"=="" (
+  where pythonw >nul 2>&1 && set "PYW_BIN=pythonw"
 )
-if "%PY_BIN%"=="" set "PY_BIN=python"
+if "%PYW_BIN%"=="" set "PYW_BIN=python"
 
 set "CF_BIN=%~dp0data\bin\cloudflared.exe"
 if not exist "%CF_BIN%" (
@@ -17,9 +17,9 @@ if not exist "%CF_BIN%" (
   curl.exe -fL --retry 3 -o "%CF_BIN%" "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
 )
 
-echo [2/3] Ensuring local WenRou AI Support Studio (127.0.0.1:18960) is running...
-powershell -NoProfile -Command "if (-not (Get-NetTCPConnection -LocalPort 18960 -State Listen -ErrorAction SilentlyContinue)) { Start-Process -FilePath '%PY_BIN%' -ArgumentList 'run_server.py','--config','config.local.json','--host','0.0.0.0','--port','18960' -WorkingDirectory '%~dp0' -WindowStyle Minimized; Start-Sleep -Seconds 2 }"
+echo [2/3] Launching detached supervisor (port 18960 + Cloudflare HTTPS tunnel)...
+powershell -NoProfile -Command "$cmd = '\"%PYW_BIN%\" -m wenrou_support.daemon_supervisor --config \"%~dp0config.local.json\" --host 0.0.0.0 --port 18960 --with-tunnel'; Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = '%~dp0' } | Out-Null"
 
-echo [3/3] Opening Cloudflare HTTPS public tunnel (watch for https://*.trycloudflare.com)...
-"%CF_BIN%" tunnel --url http://127.0.0.1:18960 --protocol http2 --no-autoupdate
+echo [3/3] Waiting for public HTTPS link...
+powershell -NoProfile -Command "for($i=0;$i -lt 20;$i++){ if(Test-Path '%~dp0data\tunnel_url.txt'){ $u=(Get-Content '%~dp0data\tunnel_url.txt' -Raw).Trim(); if($u){ Write-Host ('Public URL: ' + $u); break } }; Start-Sleep -Seconds 1 }"
 pause

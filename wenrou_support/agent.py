@@ -626,12 +626,14 @@ class SupportAgentService:
             {"changed_files": changed_files, "message": f"已完成 {len(changed_files)} 个文件修复，正在运行安全红线与 7 大质量门禁核验..."},
         )
 
+        src_dir = Path(cfg.workspaces.source_repo_dir).resolve()
         verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
         v_res = verifier.verify_worktree(
             wt_dir,
             jail,
             diff_text=diff_text,
             changed_files=changed_files,
+            source_repo_dir=src_dir,
             redactor=redactor,
             on_event=lambda et, ep: self._emit(ticket_id, et, ep),
         )
@@ -657,11 +659,45 @@ class SupportAgentService:
             self._emit(ticket_id, "done", {"status": "verify_failed", "summary": v_res.get("summary", "")})
             return
 
-        # All 7 gates + security redlines GREEN!
+        self._handle_verified_ticket(
+            ticket_id=ticket_id,
+            ticket=ticket,
+            answer_md=answer_md,
+            root_cause=root_cause,
+            fix_summary=fix_summary,
+            changed_files=changed_files,
+            redacted_diff=redacted_diff,
+            v_res=v_res,
+            redactor=redactor,
+            allow_auto_publish=True,
+            post_chat_message=True,
+        )
+
+    def _handle_verified_ticket(
+        self,
+        *,
+        ticket_id: str,
+        ticket: dict[str, Any],
+        answer_md: str,
+        root_cause: str,
+        fix_summary: str,
+        changed_files: list[str],
+        redacted_diff: str,
+        v_res: dict[str, Any],
+        redactor: OutputRedactor,
+        allow_auto_publish: bool = True,
+        post_chat_message: bool = True,
+    ) -> dict[str, Any]:
+        """Handle post-verification independent AI review & hands-free GitHub auto-publishing."""
         latest_cfg = self.cfg_mgr.get()
-        if latest_cfg.publishing.auto_publish_after_verify and not latest_cfg.publishing.emergency_stop:
+        if allow_auto_publish and latest_cfg.publishing.auto_publish_after_verify and not latest_cfg.publishing.emergency_stop:
             review_ok = True
-            ai_review: dict[str, Any] = {"skipped": True, "approved": True, "risk_level": "low", "review_summary": "已按配置跳过独立 AI 复审"}
+            ai_review: dict[str, Any] = {
+                "skipped": True,
+                "approved": True,
+                "risk_level": "low",
+                "review_summary": "已按配置跳过独立 AI 复审",
+            }
             if latest_cfg.publishing.ai_review_before_auto_publish:
                 self._emit(ticket_id, "ai_review_start", {"message": "7 大门禁已全绿，正在启动独立 AI 代码审核官复审 Diff..."})
                 ai_review = self._run_ai_code_review(
@@ -680,7 +716,7 @@ class SupportAgentService:
                 self._emit(ticket_id, "ai_review_done", ai_review)
 
             if review_ok:
-                self.store.update_ticket(ticket_id, status="verified_pending_approval")
+                self.store.update_ticket(ticket_id, status="publishing")
                 self._emit(
                     ticket_id,
                     "auto_publish_trigger",
@@ -688,59 +724,69 @@ class SupportAgentService:
                 )
                 try:
                     pub_res = self.publish_ticket(ticket_id, bump_version=True, publish_release=True, dry_run=False)
+                    v_res["publish_result"] = pub_res
+                    v_res["final_status"] = "published"
                     rel_note = f"\n- **公开 Release 下载**：{pub_res.get('release_url')}" if pub_res.get("release_url") else ""
                     rev_note = f"\n- **AI 独立审核结论**：通过（{ai_review.get('review_summary', '')}）" if ai_review.get("review_summary") else ""
+                    if post_chat_message:
+                        msg = (
+                            f"{answer_md}\n\n---\n**自动核验与发布完成**：{v_res.get('summary', '')}{rev_note}\n"
+                            f"- **源码提交**：`{str(pub_res.get('source_commit', ''))[:10]}`（版本 `{pub_res.get('new_version', '')}`）{rel_note}"
+                        )
+                        self.store.add_message(
+                            ticket["session_id"],
+                            "assistant",
+                            msg,
+                            mode="bugfix",
+                            meta={"ticket_id": ticket_id, "status": "published", "publish_result": pub_res, "ai_review": ai_review},
+                        )
+                    self._emit(ticket_id, "done", {"status": "published", "publish_result": pub_res, "ai_review": ai_review})
+                    return v_res
+                except Exception as exc:
+                    err_s = redactor.redact(str(exc))
+                    v_res["publish_error"] = err_s
+                    v_res["final_status"] = "verified_pending_approval"
+                    self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动发布未完成：{err_s}")
+                    self._emit(ticket_id, "publish_error", {"error": err_s})
+            else:
+                reason = str(ai_review.get("review_summary") or "独立 AI 审核未放行")
+                v_res["final_status"] = "verified_pending_approval"
+                self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动审核拦截：{reason}")
+                if post_chat_message:
                     msg = (
-                        f"{answer_md}\n\n---\n**自动核验与发布完成**：{v_res.get('summary', '')}{rev_note}\n"
-                        f"- **源码提交**：`{str(pub_res.get('source_commit', ''))[:10]}`（版本 `{pub_res.get('new_version', '')}`）{rel_note}"
+                        f"{answer_md}\n\n---\n**7 大门禁通过，但独立 AI 代码审核未自动放行**：{reason}\n"
+                        f"**涉及文件**：{', '.join(f'`{f}`' for f in changed_files)}\n"
+                        "补丁已安全暂存于待处理队列，未自动推送到 GitHub。"
                     )
                     self.store.add_message(
                         ticket["session_id"],
                         "assistant",
                         msg,
                         mode="bugfix",
-                        meta={"ticket_id": ticket_id, "status": "published", "publish_result": pub_res, "ai_review": ai_review},
+                        meta={"ticket_id": ticket_id, "status": "verified_pending_approval", "ai_review": ai_review},
                     )
-                    self._emit(ticket_id, "done", {"status": "published", "publish_result": pub_res, "ai_review": ai_review})
-                    return
-                except Exception as exc:
-                    err_s = redactor.redact(str(exc))
-                    self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动发布未完成：{err_s}")
-                    self._emit(ticket_id, "publish_error", {"error": err_s})
-            else:
-                reason = str(ai_review.get("review_summary") or "独立 AI 审核未放行")
-                self.store.update_ticket(ticket_id, status="verified_pending_approval", error_text=f"自动审核拦截：{reason}")
-                msg = (
-                    f"{answer_md}\n\n---\n**7 大门禁通过，但独立 AI 代码审核未自动放行**：{reason}\n"
-                    f"**涉及文件**：{', '.join(f'`{f}`' for f in changed_files)}\n"
-                    "补丁已安全暂存于待处理队列，未自动推送到 GitHub。"
-                )
-                self.store.add_message(
-                    ticket["session_id"],
-                    "assistant",
-                    msg,
-                    mode="bugfix",
-                    meta={"ticket_id": ticket_id, "status": "verified_pending_approval", "ai_review": ai_review},
-                )
                 self._emit(ticket_id, "done", {"status": "verified_pending_approval", "ai_review": ai_review})
-                return
+                return v_res
 
+        v_res["final_status"] = "verified_pending_approval"
         self.store.update_ticket(ticket_id, status="verified_pending_approval")
-        msg = (
-            f"{answer_md}\n\n---\n**核验通过**：{v_res.get('summary', '')}\n"
-            f"**涉及文件**：{', '.join(f'`{f}`' for f in changed_files)}\n"
-            "已进入 **待发布队列**，管理员审核 Diff 后可一键双轨发布到 GitHub。"
-        )
-        self.store.add_message(
-            ticket["session_id"],
-            "assistant",
-            msg,
-            mode="bugfix",
-            meta={"ticket_id": ticket_id, "status": "verified_pending_approval", "changed_files": changed_files},
-        )
+        if post_chat_message:
+            msg = (
+                f"{answer_md}\n\n---\n**核验通过**：{v_res.get('summary', '')}\n"
+                f"**涉及文件**：{', '.join(f'`{f}`' for f in changed_files)}\n"
+                "已进入 **待发布队列**，管理员审核 Diff 后可一键双轨发布到 GitHub。"
+            )
+            self.store.add_message(
+                ticket["session_id"],
+                "assistant",
+                msg,
+                mode="bugfix",
+                meta={"ticket_id": ticket_id, "status": "verified_pending_approval", "changed_files": changed_files},
+            )
         self._emit(ticket_id, "done", {"status": "verified_pending_approval", "summary": v_res.get("summary", "")})
+        return v_res
 
-    def reverify_ticket(self, ticket_id: str) -> dict[str, Any]:
+    def reverify_ticket(self, ticket_id: str, *, auto_publish_if_enabled: bool = True) -> dict[str, Any]:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             raise KeyError(f"工单不存在: {ticket_id}")
@@ -749,23 +795,53 @@ class SupportAgentService:
             raise RuntimeError("该工单的隔离沙箱目录已清理，无法重新核验。")
         cfg = self.cfg_mgr.get()
         wt_dir = Path(wt_raw).resolve()
+        src_dir = Path(cfg.workspaces.source_repo_dir).resolve()
         docs_dir = Path(cfg.workspaces.release_repo_dir).resolve() if cfg.workspaces.release_repo_dir else None
-        redactor = OutputRedactor([wt_dir, Path(cfg.workspaces.source_repo_dir).resolve()], enabled=cfg.security.redact_paths)
+        WorktreeManager.sync_worktree_runtime_assets(wt_dir, src_dir)
+        redactor = OutputRedactor([wt_dir, src_dir], enabled=cfg.security.redact_paths)
         jail = WorkspaceJail(wt_dir, docs_dir if (docs_dir and docs_dir.is_dir()) else None)
         diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
-        self.store.update_ticket(ticket_id, status="fix_ready_verifying", changed_files=changed_files, diff_text=redactor.redact(diff_text))
+        redacted_diff = redactor.redact(diff_text)
+        self.store.update_ticket(ticket_id, status="fix_ready_verifying", changed_files=changed_files, diff_text=redacted_diff)
         verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
         v_res = verifier.verify_worktree(
             wt_dir,
             jail,
             diff_text=diff_text,
             changed_files=changed_files,
+            source_repo_dir=src_dir,
             redactor=redactor,
             on_event=lambda et, ep: self._emit(ticket_id, et, ep),
         )
-        new_status = "verified_pending_approval" if v_res.get("ok") else "verify_failed"
-        self.store.update_ticket(ticket_id, status=new_status, security_audit=v_res.get("security_audit", {}), verify_result=v_res)
-        return v_res
+        if not v_res.get("ok"):
+            self.store.update_ticket(
+                ticket_id,
+                status="verify_failed",
+                security_audit=v_res.get("security_audit", {}),
+                verify_result=v_res,
+                error_text="",
+            )
+            v_res["final_status"] = "verify_failed"
+            return v_res
+        self.store.update_ticket(
+            ticket_id,
+            security_audit=v_res.get("security_audit", {}),
+            verify_result=v_res,
+            error_text="",
+        )
+        return self._handle_verified_ticket(
+            ticket_id=ticket_id,
+            ticket=ticket,
+            answer_md=str(ticket.get("answer_markdown") or ticket.get("fix_summary") or f"工单 {ticket_id} 重新核验通过。"),
+            root_cause=str(ticket.get("root_cause") or ""),
+            fix_summary=str(ticket.get("fix_summary") or ""),
+            changed_files=changed_files,
+            redacted_diff=redacted_diff,
+            v_res=v_res,
+            redactor=redactor,
+            allow_auto_publish=auto_publish_if_enabled,
+            post_chat_message=auto_publish_if_enabled,
+        )
 
     def publish_ticket(
         self,

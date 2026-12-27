@@ -15,6 +15,18 @@ _GATE_LINE_RE = re.compile(
     r"-->\s*\[(?P<label>[^\]]+)\]\s+(?P<status>PASS|FAIL)\s*\(rc=(?P<rc>-?\d+),\s*(?P<dt>[0-9.]+)s\)",
     re.IGNORECASE,
 )
+_UNITTEST_FAIL_RE = re.compile(r"^(?:FAIL|ERROR):\s+(?P<name>\S+)\s+\((?P<qual>[^)]+)\)", re.MULTILINE)
+
+
+def parse_unittest_failures(output: str) -> dict[str, set[str]]:
+    """Extract {module_name: {qual_test_id, ...}} from Python unittest verbose/default output."""
+    out: dict[str, set[str]] = {}
+    for m in _UNITTEST_FAIL_RE.finditer(output or ""):
+        qual = m.group("qual").strip()
+        mod = qual.split(".", 1)[0].strip()
+        if mod:
+            out.setdefault(mod, set()).add(qual)
+    return out
 
 
 def parse_run_all_tests_output(output: str) -> list[dict[str, Any]]:
@@ -88,6 +100,97 @@ class ReleaseVerifier:
                     errors.append(f"node --check failed for {rel}: {(r.stderr or r.stdout).strip()[:300]}")
         return (len(errors) == 0), errors
 
+    def _run_touched_tests(
+        self,
+        worktree_dir: Path,
+        changed_files: list[str],
+        env: dict[str, str],
+    ) -> tuple[bool, list[str]]:
+        """Ensure every modified/added test file passes 100% with zero failures."""
+        errors: list[str] = []
+        node_bin = shutil.which("node")
+        test_env = dict(env)
+        test_env["PYTHONPATH"] = str(worktree_dir)
+        for rel in changed_files:
+            norm = rel.replace("\\", "/")
+            fpath = worktree_dir / norm
+            if not fpath.is_file():
+                continue
+            is_py_test = norm.startswith(("tests/test_", "device_center/test_", "results_ui/test_")) and norm.endswith(".py")
+            is_js_test = norm.endswith(".cjs") and ("test_" in fpath.name or ".test." in fpath.name)
+            if not (is_py_test or is_js_test):
+                continue
+            if is_js_test and node_bin:
+                cmd = [node_bin, "--test", str(fpath)]
+            else:
+                cmd = [self.python_executable, "-m", "unittest", "discover", "-s", str(fpath.parent), "-p", fpath.name, "-v"]
+            r = subprocess.run(
+                cmd,
+                cwd=str(worktree_dir),
+                env=test_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                creationflags=_popen_flags(),
+            )
+            if r.returncode != 0:
+                tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-1200:]
+                errors.append(f"Modified test {norm} failed (rc={r.returncode}):\n{tail}")
+        return (len(errors) == 0), errors
+
+    def _check_preexisting_gate1_failures(
+        self,
+        *,
+        combined_output: str,
+        changed_files: list[str],
+        source_repo_dir: Path | None,
+        env: dict[str, str],
+    ) -> tuple[bool, list[str]]:
+        """Verify whether Gate 1 failures already exist identically on clean source_repo_dir (zero new regressions)."""
+        if source_repo_dir is None or not source_repo_dir.is_dir():
+            return False, []
+        # Slice only Gate 1 output before Gate 2 starts
+        g1_end = combined_output.find("=== [Gate 2:")
+        g1_text = combined_output[:g1_end] if g1_end != -1 else combined_output
+        wt_failures = parse_unittest_failures(g1_text)
+        if not wt_failures:
+            return False, []
+
+        # Any failure inside a file touched by this ticket is NEVER pre-existing -> hard fail!
+        touched_mods = {
+            Path(f).stem for f in changed_files if f.replace("\\", "/").startswith("tests/") and f.endswith(".py")
+        }
+        if any(mod in touched_mods for mod in wt_failures):
+            return False, []
+
+        # Run ONLY the specific failing modules on clean source_repo_dir
+        base_env = dict(env)
+        base_env["PYTHONPATH"] = str(source_repo_dir)
+        preexisting: list[str] = []
+        for mod, wt_ids in sorted(wt_failures.items()):
+            mod_file = source_repo_dir / "tests" / f"{mod}.py"
+            if not mod_file.is_file():
+                return False, []
+            r = subprocess.run(
+                [self.python_executable, "-m", "unittest", "discover", "-s", str(mod_file.parent), "-p", mod_file.name],
+                cwd=str(source_repo_dir),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+                creationflags=_popen_flags(),
+            )
+            base_out = (r.stdout or "") + "\n" + (r.stderr or "")
+            base_ids = parse_unittest_failures(base_out).get(mod, set())
+            if not wt_ids.issubset(base_ids):
+                return False, []
+            preexisting.extend(sorted(wt_ids))
+        return True, preexisting
+
     def verify_worktree(
         self,
         worktree_dir: Path,
@@ -95,6 +198,7 @@ class ReleaseVerifier:
         *,
         diff_text: str,
         changed_files: list[str],
+        source_repo_dir: Path | None = None,
         redactor: OutputRedactor | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -134,6 +238,37 @@ class ReleaseVerifier:
 
         env = build_sanitized_env({"WENROU_TEST_MODE": "1", "WENROU_SANDBOX_VERIFY": "1", "PYTHONDONTWRITEBYTECODE": "1"})
 
+        def _list_untracked() -> set[str]:
+            r_st = subprocess.run(
+                ["git", "status", "--porcelain", "-uall"],
+                cwd=str(worktree_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                creationflags=_popen_flags(),
+            )
+            if r_st.returncode != 0:
+                return set()
+            out_u: set[str] = set()
+            for ln in (r_st.stdout or "").splitlines():
+                if ln.startswith("?? ") and len(ln) >= 4:
+                    out_u.add(ln[3:].strip().strip('"').replace("\\", "/"))
+            return out_u
+
+        pre_untracked = _list_untracked()
+
+        def _cleanup_test_artifacts() -> None:
+            for rel_u in _list_untracked() - pre_untracked:
+                p_u = worktree_dir / rel_u
+                try:
+                    if p_u.is_file():
+                        p_u.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         emit("verify_step", {"stage": "syntax_check", "message": f"正在检查 {len(changed_files)} 个变更文件语法..."})
         syn_ok, syn_errs = self._syntax_precheck(worktree_dir, changed_files, env)
         if not syn_ok:
@@ -150,43 +285,62 @@ class ReleaseVerifier:
                 "summary": "语法预检未通过：" + syn_errs[0][:160],
             }
 
-        runner = worktree_dir / "run_all_tests.py"
-        if runner.is_file():
-            cmd = [self.python_executable, str(runner)]
-            runner_label = "run_all_tests.py (7 大发布门禁)"
-        else:
-            cmd = [self.python_executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
-            runner_label = "unittest discover (tests)"
-
-        emit("verify_step", {"stage": "full_suite", "message": f"正在沙箱副本运行 {runner_label}..."})
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(worktree_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout_s,
-                creationflags=_popen_flags(),
-            )
-            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-            rc = int(proc.returncode)
-        except subprocess.TimeoutExpired as exc:
-            out_s = str(exc.stdout or "") + "\n" + str(exc.stderr or "")
-            return {
-                "ok": False,
-                "security_ok": True,
-                "security_audit": audit,
-                "gates": parse_run_all_tests_output(out_s),
-                "passed_gates": 0,
-                "total_gates": 0,
-                "returncode": -2,
-                "duration_s": round(time.perf_counter() - t0, 2),
-                "log_tail": redact(out_s[-24000:]),
-                "summary": f"核验超时（>{self.timeout_s}s）",
-            }
+            emit("verify_step", {"stage": "touched_tests", "message": "正在优先验证本工单修改/新增的回归测试..."})
+            touched_ok, touched_errs = self._run_touched_tests(worktree_dir, changed_files, env)
+            if not touched_ok:
+                return {
+                    "ok": False,
+                    "security_ok": True,
+                    "security_audit": audit,
+                    "gates": [{"name": "touched-regression-tests", "passed": False, "returncode": 1, "duration_s": round(time.perf_counter() - t0, 2)}],
+                    "passed_gates": 0,
+                    "total_gates": 1,
+                    "returncode": 1,
+                    "duration_s": round(time.perf_counter() - t0, 2),
+                    "log_tail": redact("\n".join(touched_errs)),
+                    "summary": "本工单回归测试未通过，已拦截发布。",
+                }
+
+            runner = worktree_dir / "run_all_tests.py"
+            if runner.is_file():
+                cmd = [self.python_executable, str(runner)]
+                runner_label = "run_all_tests.py (7 大发布门禁)"
+            else:
+                cmd = [self.python_executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]
+                runner_label = "unittest discover (tests)"
+
+            emit("verify_step", {"stage": "full_suite", "message": f"正在沙箱副本运行 {runner_label}..."})
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(worktree_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout_s,
+                    creationflags=_popen_flags(),
+                )
+                combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                rc = int(proc.returncode)
+            except subprocess.TimeoutExpired as exc:
+                out_s = str(exc.stdout or "") + "\n" + str(exc.stderr or "")
+                return {
+                    "ok": False,
+                    "security_ok": True,
+                    "security_audit": audit,
+                    "gates": parse_run_all_tests_output(out_s),
+                    "passed_gates": 0,
+                    "total_gates": 0,
+                    "returncode": -2,
+                    "duration_s": round(time.perf_counter() - t0, 2),
+                    "log_tail": redact(out_s[-24000:]),
+                    "summary": f"核验超时（>{self.timeout_s}s）",
+                }
+        finally:
+            _cleanup_test_artifacts()
 
         gates = parse_run_all_tests_output(combined)
         if not gates:
@@ -200,13 +354,40 @@ class ReleaseVerifier:
             ]
         passed_gates = sum(1 for g in gates if g["passed"])
         total_gates = len(gates)
-        ok = (rc == 0) and (passed_gates == total_gates) and total_gates > 0
+        preexisting_failures: list[str] = []
+
+        # Baseline-aware check: if Gates 2..7 are ALL green and ONLY Gate 1 has pre-existing
+        # baseline failures identical to unmodified source HEAD (zero new regressions), allow pass!
+        failed_gates = [g for g in gates if not g["passed"]]
+        if (
+            rc != 0
+            and len(failed_gates) == 1
+            and "Gate 1:" in failed_gates[0]["name"]
+            and source_repo_dir is not None
+        ):
+            emit("verify_step", {"stage": "baseline_diff", "message": "正在对比主分支基线，核验 Gate 1 失败是否全部为既有历史用例（零新增回归）..."})
+            all_preexisting, preexisting_failures = self._check_preexisting_gate1_failures(
+                combined_output=combined,
+                changed_files=changed_files,
+                source_repo_dir=source_repo_dir,
+                env=env,
+            )
+            if all_preexisting and preexisting_failures:
+                failed_gates[0]["passed"] = True
+                failed_gates[0]["note"] = f"zero_new_regressions ({len(preexisting_failures)} pre-existing on HEAD)"
+                passed_gates = sum(1 for g in gates if g["passed"])
+
+        ok = (passed_gates == total_gates) and total_gates > 0 and (rc == 0 or bool(preexisting_failures))
         dt = round(time.perf_counter() - t0, 2)
-        summary = (
-            f"全部 {passed_gates}/{total_gates} 项质量门禁与安全红线通过（耗时 {dt:.1f}s）"
-            if ok
-            else f"门禁未全绿：{passed_gates}/{total_gates} 通过（rc={rc}，耗时 {dt:.1f}s）"
-        )
+        if ok and preexisting_failures:
+            summary = (
+                f"全部 {passed_gates}/{total_gates} 项门禁零新增回归通过（本工单回归测试 100% 通过，"
+                f"排除主分支既有 {len(preexisting_failures)} 项历史遗留失败，耗时 {dt:.1f}s）"
+            )
+        elif ok:
+            summary = f"全部 {passed_gates}/{total_gates} 项质量门禁与安全红线通过（耗时 {dt:.1f}s）"
+        else:
+            summary = f"门禁未全绿：{passed_gates}/{total_gates} 通过（rc={rc}，耗时 {dt:.1f}s）"
         emit("verify_done", {"ok": ok, "passed_gates": passed_gates, "total_gates": total_gates, "summary": summary})
         return {
             "ok": ok,
@@ -215,6 +396,7 @@ class ReleaseVerifier:
             "gates": gates,
             "passed_gates": passed_gates,
             "total_gates": total_gates,
+            "preexisting_baseline_failures": preexisting_failures,
             "returncode": rc,
             "duration_s": dt,
             "log_tail": redact(combined[-24000:]),

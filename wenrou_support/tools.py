@@ -17,6 +17,13 @@ _MAX_SEARCH_HITS = 120
 _SAFE_TEST_RE = re.compile(
     r"^(?:tests/test_[A-Za-z0-9_]+\.py|device_center/test_[A-Za-z0-9_]+\.(?:py|cjs)|results_ui/(?:test_[A-Za-z0-9_]+\.py|panel\.test\.cjs))$"
 )
+_IGNORED_UNTRACKED_NAMES = frozenset({
+    "auto_ap_sp_config.json",
+    "auto_ap_sp_config.tmp",
+    ".coverage",
+    "coverage.xml",
+})
+_IGNORED_UNTRACKED_SUFFIXES = (".pyc", ".pyo", ".tmp", ".log")
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./-]{2,}|[\u4e00-\u9fff]{2,}")
 _STOPWORDS = frozenset({
     "温柔冒险", "请问", "怎么", "为什么", "如何", "问题", "帮我", "一下", "可以", "这个", "那个",
@@ -63,10 +70,53 @@ class WorktreeManager:
         base_commit = (head_r.stdout or "").strip()
 
         _run_git(["branch", "-D", branch], self.source_repo_dir)
-        add_r = _run_git(["worktree", "add", "-b", branch, str(wt_dir), base_commit], self.source_repo_dir, timeout_s=90)
+        add_r = _run_git(
+            ["-c", "core.autocrlf=false", "worktree", "add", "-b", branch, str(wt_dir), base_commit],
+            self.source_repo_dir,
+            timeout_s=90,
+        )
         if add_r.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {(add_r.stderr or add_r.stdout).strip()[:400]}")
+        self.sync_worktree_runtime_assets(wt_dir, self.source_repo_dir)
         return wt_dir, branch, base_commit
+
+    @staticmethod
+    def sync_worktree_runtime_assets(worktree_dir: Path | str, source_repo_dir: Path | str) -> None:
+        """Mirror required gitignored test assets (e.g. ml_trajectory/checkpoints) and fix CRLF-pinned dirs."""
+        wt = Path(worktree_dir).resolve()
+        src = Path(source_repo_dir).resolve()
+        if wt == src:
+            return
+        # Copy small gitignored model/test assets needed by full release gate tests
+        for rel_asset_dir in ("ml_trajectory/checkpoints",):
+            src_sub = src / rel_asset_dir
+            wt_sub = wt / rel_asset_dir
+            if src_sub.is_dir() and not wt_sub.exists():
+                try:
+                    shutil.copytree(src_sub, wt_sub)
+                except OSError:
+                    pass
+        # Ensure LF-pinned UI directories (results_ui, device_center) match exact git blob hashes
+        # IMPORTANT: pass -c core.autocrlf=false per-command (never mutate shared .git/config!)
+        st = _run_git(["-c", "core.autocrlf=false", "status", "--porcelain"], wt)
+        dirty_set = {
+            ln[3:].strip().strip('"').replace("\\", "/")
+            for ln in (st.stdout or "").splitlines()
+            if len(ln) >= 4
+        }
+        for pinned_dir in ("results_ui", "device_center"):
+            if not (wt / pinned_dir).is_dir():
+                continue
+            if any(p.startswith(pinned_dir + "/") for p in dirty_set):
+                continue
+            # Re-checkout pinned dir with core.autocrlf=false so SHA-256 hashes match exact LF blobs
+            for f in (wt / pinned_dir).rglob("*"):
+                if f.is_file() and f.suffix.lower() in (".html", ".js", ".cjs", ".css", ".json", ".md"):
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+            _run_git(["-c", "core.autocrlf=false", "checkout", "HEAD", "--", pinned_dir], wt)
 
     def remove_worktree(self, worktree_dir: Path | str, branch_name: str = "") -> None:
         wt = Path(worktree_dir).resolve()
@@ -101,9 +151,12 @@ class WorktreeManager:
                 continue
             if " -> " in rel:
                 rel = rel.split(" -> ", 1)[1].strip()
-            changed.append(rel)
             if code == "??":
+                base_name = Path(rel).name
+                if base_name in _IGNORED_UNTRACKED_NAMES or base_name.lower().endswith(_IGNORED_UNTRACKED_SUFFIXES):
+                    continue
                 untracked.append(rel)
+            changed.append(rel)
 
         changed = sorted(set(changed))
         diff_parts: list[str] = []
@@ -313,7 +366,20 @@ class SandboxedToolkit:
             except re.error:
                 regex_obj = None
         hits: list[dict[str, Any]] = []
-        for rel in self.jail.iter_safe_files(scope, subdir=subdir, max_files=1000):
+        candidate_files: list[str]
+        if subdir:
+            try:
+                maybe_file = self.jail.resolve_path(scope, subdir, for_write=False)
+                if maybe_file.is_file():
+                    candidate_files = [self.jail.normalize_rel_path(subdir)]
+                else:
+                    candidate_files = self.jail.iter_safe_files(scope, subdir=subdir, max_files=1000)
+            except SecurityViolation:
+                candidate_files = self.jail.iter_safe_files(scope, subdir=subdir, max_files=1000)
+        else:
+            candidate_files = self.jail.iter_safe_files(scope, subdir="", max_files=1000)
+
+        for rel in candidate_files:
             try:
                 p = self.jail.resolve_path(scope, rel, for_write=False)
                 if not p.is_file() or p.stat().st_size > _MAX_FILE_BYTES:
@@ -377,14 +443,18 @@ class SandboxedToolkit:
             return {"ok": False, "error": f"目标文件不存在: {rel_path}"}
         if not old_text:
             return {"ok": False, "error": "old_text 不能为空"}
-        raw = p.read_text(encoding="utf-8")
-        count = raw.count(old_text)
+        raw_bytes = p.read_bytes()
+        orig_nl = "\r\n" if b"\r\n" in raw_bytes else "\n"
+        raw = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+        norm_old = old_text.replace("\r\n", "\n")
+        norm_new = new_text.replace("\r\n", "\n")
+        count = raw.count(norm_old)
         if count == 0:
             return {"ok": False, "error": "未在文件中找到完全匹配的 old_text，请先 read_file 核对精确文本。"}
         if count > 1 and not replace_all:
             return {"ok": False, "error": f"old_text 出现 {count} 次，请补充上下文使其唯一或传 replace_all=true。"}
-        updated = raw.replace(old_text, new_text) if replace_all else raw.replace(old_text, new_text, 1)
-        p.write_text(updated, encoding="utf-8")
+        updated = raw.replace(norm_old, norm_new) if replace_all else raw.replace(norm_old, norm_new, 1)
+        p.write_text(updated, encoding="utf-8", newline=orig_nl)
         return {"ok": True, "rel_path": rel_path.replace("\\", "/"), "replacements": count if replace_all else 1}
 
     def _create_file(self, rel_path: str, content: str, overwrite: bool) -> dict[str, Any]:
@@ -394,7 +464,7 @@ class SandboxedToolkit:
         if len(content.encode("utf-8")) > _MAX_FILE_BYTES:
             return {"ok": False, "error": "写入内容超过大小限制"}
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        p.write_text(content.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
         return {"ok": True, "rel_path": rel_path.replace("\\", "/"), "bytes": len(content.encode("utf-8"))}
 
     def _git_diff(self) -> dict[str, Any]:
@@ -415,14 +485,22 @@ class SandboxedToolkit:
         if not p.is_file():
             return {"ok": False, "error": f"测试文件不存在: {norm}"}
         root = self.jail.resolve_dir("source", "")
-        env = build_sanitized_env({"WENROU_TEST_MODE": "1", "WENROU_SANDBOX_VERIFY": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+        env = build_sanitized_env(
+            {
+                "WENROU_TEST_MODE": "1",
+                "WENROU_SANDBOX_VERIFY": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": str(root),
+            }
+        )
         if norm.endswith(".cjs"):
             node_bin = shutil.which("node")
             if not node_bin:
                 return {"ok": False, "error": "本机未找到 node 可执行文件"}
             cmd = [node_bin, "--test", str(p)]
         else:
-            cmd = [self.python_executable, "-m", "unittest", str(p)]
+            start_dir = str(p.parent)
+            cmd = [self.python_executable, "-m", "unittest", "discover", "-s", start_dir, "-p", p.name, "-v"]
         r = subprocess.run(
             cmd,
             cwd=str(root),

@@ -20,7 +20,7 @@ from wenrou_support.config import AppConfig, PublishingConfig, SecurityConfig, W
 from wenrou_support.publisher import DualTrackPublisher
 from wenrou_support.security import OutputRedactor, WorkspaceJail
 from wenrou_support.tools import WorktreeManager
-from wenrou_support.verifier import ReleaseVerifier, parse_run_all_tests_output
+from wenrou_support.verifier import ReleaseVerifier, parse_run_all_tests_output, parse_unittest_failures
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -203,6 +203,97 @@ class TestReleaseVerifier(unittest.TestCase):
         self.assertTrue(all(g["passed"] for g in result["gates"]))
         self.assertTrue((self._tmp / "runner_executed.marker").exists())
         self.assertTrue(any(kind == "verify_done" for kind, _ in events))
+
+    def test_baseline_diff_allows_preexisting_gate1_failures_and_blocks_new_regressions(self) -> None:
+        # Create matching clean source_repo_dir with one pre-existing failing test module
+        src_dir = Path(tempfile.mkdtemp(prefix="wra_base_src_")).resolve()
+        self.addCleanup(shutil.rmtree, src_dir, ignore_errors=True)
+        (src_dir / "tests").mkdir(parents=True)
+        (src_dir / "tests" / "test_legacy_broken.py").write_text(
+            "import unittest\n\nclass Legacy(unittest.TestCase):\n    def test_old_bug(self):\n        self.fail('preexisting')\n",
+            encoding="utf-8",
+        )
+        (self._tmp / "tests").mkdir(parents=True, exist_ok=True)
+        (self._tmp / "tests" / "test_new_fix.py").write_text(
+            "import unittest\n\nclass FixCheck(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1 + 1, 2)\n",
+            encoding="utf-8",
+        )
+        (self._tmp / "dev_modules" / "clean.py").write_text("x = 2\n", encoding="utf-8")
+
+        def _write_gate1_runner(fail_lines: list[str]) -> None:
+            body = [
+                "import sys",
+                "print('=== [Gate 1: Python unittest] ===')",
+                *[f"print({ln!r})" for ln in fail_lines],
+                "print('--> [Gate 1: Python unittest] FAIL (rc=1, 0.25s)')",
+                "print('=== [Gate 2: Integrity] ===')",
+                "print('--> [Gate 2: Integrity] PASS (rc=0, 0.10s)')",
+                "sys.exit(1)",
+            ]
+            (self._tmp / "run_all_tests.py").write_text("\n".join(body) + "\n", encoding="utf-8")
+
+        diff = "+++ b/dev_modules/clean.py\n+x = 2\n"
+
+        # Case A: Gate 1 fails ONLY on the exact pre-existing legacy test -> PASS with transparent record
+        _write_gate1_runner(["FAIL: test_old_bug (test_legacy_broken.Legacy.test_old_bug)"])
+        res_ok = self.verifier.verify_worktree(
+            self._tmp,
+            self.jail,
+            diff_text=diff,
+            changed_files=["dev_modules/clean.py", "tests/test_new_fix.py"],
+            source_repo_dir=src_dir,
+        )
+        self.assertTrue(res_ok["ok"], f"Expected baseline-aware pass, got: {res_ok}")
+        self.assertEqual(res_ok["passed_gates"], 2)
+        self.assertEqual(res_ok["preexisting_baseline_failures"], ["test_legacy_broken.Legacy.test_old_bug"])
+
+        # Case B: Gate 1 adds a NEW regression not present in source_repo_dir -> MUST FAIL
+        _write_gate1_runner(
+            [
+                "FAIL: test_old_bug (test_legacy_broken.Legacy.test_old_bug)",
+                "FAIL: test_new_regression (test_legacy_broken.Legacy.test_new_regression)",
+            ]
+        )
+        res_fail = self.verifier.verify_worktree(
+            self._tmp,
+            self.jail,
+            diff_text=diff,
+            changed_files=["dev_modules/clean.py", "tests/test_new_fix.py"],
+            source_repo_dir=src_dir,
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual(res_fail["passed_gates"], 1)
+
+    def test_parse_unittest_failures_extracts_module_map(self) -> None:
+        raw = (
+            "FAIL: test_a (test_mod_one.Case.test_a)\n"
+            "ERROR: test_b (test_mod_two.Case.test_b)\n"
+        )
+        parsed = parse_unittest_failures(raw)
+        self.assertEqual(
+            parsed,
+            {
+                "test_mod_one": {"test_mod_one.Case.test_a"},
+                "test_mod_two": {"test_mod_two.Case.test_b"},
+            },
+        )
+
+    def test_touched_failing_test_blocks_before_full_suite(self) -> None:
+        (self._tmp / "tests").mkdir(parents=True, exist_ok=True)
+        (self._tmp / "tests" / "test_bad_fix.py").write_text(
+            "import unittest\n\nclass BadFix(unittest.TestCase):\n    def test_fail(self):\n        self.assertEqual(1, 2)\n",
+            encoding="utf-8",
+        )
+        self._write_synthetic_runner()
+        res = self.verifier.verify_worktree(
+            self._tmp,
+            self.jail,
+            diff_text="+++ b/tests/test_bad_fix.py\n+pass\n",
+            changed_files=["tests/test_bad_fix.py"],
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["gates"][0]["name"], "touched-regression-tests")
+        self.assertFalse((self._tmp / "runner_executed.marker").exists())
 
 
 class TestDualTrackPublisherEndToEnd(unittest.TestCase):

@@ -252,6 +252,10 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
             self._serve_file(self.server.web_dir / rel)
             return
 
+        if path == "/api/health":
+            self._send_json({"ok": True, "status": "ok"})
+            return
+
         if path == "/api/public/info":
             summary = self.server.cfg_mgr.public_summary()
             summary["stats"] = self.server.store.stats()
@@ -426,7 +430,10 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
             tid, action = parts[0], parts[1]
             try:
                 if action == "verify":
-                    res = self.server.agent.reverify_ticket(tid)
+                    res = self.server.agent.reverify_ticket(
+                        tid,
+                        auto_publish_if_enabled=bool(body.get("auto_publish", True)),
+                    )
                     self._send_json({"ok": True, "verify_result": res})
                     return
                 if action == "publish":
