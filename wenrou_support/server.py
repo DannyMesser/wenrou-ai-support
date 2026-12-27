@@ -142,7 +142,7 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
             length = 0
         if length <= 0:
             return {}
-        if length > 2 * 1024 * 1024:
+        if length > 8 * 1024 * 1024:
             raise ValueError("请求体过大")
         raw = self.rfile.read(length).decode("utf-8", errors="replace")
         obj = json.loads(raw)
@@ -211,7 +211,7 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
                 _write_sse("done", {"ticket": _sanitize_ticket_for_role(cur, is_admin=self._is_admin(qs))})
                 return
 
-            deadline = time.monotonic() + 600.0
+            deadline = time.monotonic() + 3600.0
             while time.monotonic() < deadline:
                 try:
                     ev = q.get(timeout=15.0)

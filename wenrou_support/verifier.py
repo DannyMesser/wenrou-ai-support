@@ -184,7 +184,7 @@ class ReleaseVerifier:
                 "total_gates": 0,
                 "returncode": -2,
                 "duration_s": round(time.perf_counter() - t0, 2),
-                "log_tail": redact(out_s[-4000:]),
+                "log_tail": redact(out_s[-24000:]),
                 "summary": f"核验超时（>{self.timeout_s}s）",
             }
 
@@ -217,6 +217,6 @@ class ReleaseVerifier:
             "total_gates": total_gates,
             "returncode": rc,
             "duration_s": dt,
-            "log_tail": redact(combined[-6000:]),
+            "log_tail": redact(combined[-24000:]),
             "summary": summary,
         }

@@ -124,8 +124,8 @@ class SupportAgentService:
         clean_msg = (message or "").strip()
         if not clean_msg:
             raise ValueError("消息内容不能为空")
-        if len(clean_msg) > 8000:
-            raise ValueError("单条消息长度不可超过 8000 字")
+        if len(clean_msg) > 100000:
+            raise ValueError("单条消息长度不可超过 100000 字")
         eff_mode = "bugfix" if mode == "bugfix" else "qa"
         if eff_mode == "bugfix" and not cfg.security.allow_user_bugfix:
             raise PermissionError("管理员当前已关闭用户端自动修 Bug 功能，请使用问答模式。")
@@ -168,14 +168,14 @@ class SupportAgentService:
                     meta={"ticket_id": ticket_id, "status": "failed"},
                 )
 
-    def _build_conversation_history_text(self, session_id: str, limit: int = 8) -> str:
+    def _build_conversation_history_text(self, session_id: str, limit: int = 24) -> str:
         msgs = self.store.get_messages(session_id, limit=limit)
         if len(msgs) <= 1:
             return ""
         lines: list[str] = []
         for m in msgs[:-1]:
             role = "用户" if m["role"] == "user" else "助手"
-            lines.append(f"[{role}]: {str(m['content'])[:600]}")
+            lines.append(f"[{role}]: {str(m['content'])[:8000]}")
         return "\n".join(lines)
 
     def _run_ticket(self, ticket_id: str) -> None:
@@ -243,135 +243,148 @@ class SupportAgentService:
             + f"当前用户请求（模式={mode}）：\n{ticket['user_prompt']}"
         )
 
-        conv_id = ""
         transcript: list[str] = [initial_user_msg]
         final_payload: dict[str, Any] | None = None
 
-        for step in range(1, max_steps + 1):
-            self._emit(
-                ticket_id,
-                "llm_thinking",
-                {"step": step, "max_steps": max_steps, "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model},
-            )
-            if conv_id and cfg.ai.backend == "agy_cli":
-                prompt_for_turn = transcript[-1]
-            else:
-                prompt_for_turn = "\n\n---\n\n".join(transcript)
-                if len(prompt_for_turn) > 24000:
-                    prompt_for_turn = transcript[0][:8000] + "\n...[EARLIER STEPS COMPACTED]...\n" + "\n\n---\n\n".join(transcript[-4:])[-14000:]
-
-            resp = self.llm.chat_json(cfg.ai, sys_prompt, prompt_for_turn, conversation_id=conv_id)
-            if not resp.ok and conv_id:
-                conv_id = ""
-                full_prompt = "\n\n---\n\n".join(transcript)[-22000:]
-                resp = self.llm.chat_json(cfg.ai, sys_prompt, full_prompt, conversation_id="")
-            if not resp.ok:
-                raise RuntimeError(resp.error or f"AI 引擎返回失败（model={resp.model}）")
-
-            if resp.conversation_id:
-                conv_id = resp.conversation_id
-            parsed = resp.parsed or {}
-            action = str(parsed.get("action") or "").strip().lower()
-
-            if action in ("tool_call", "tool_calls"):
-                raw_calls: list[dict[str, Any]] = []
-                if action == "tool_calls" and isinstance(parsed.get("calls"), list):
-                    raw_calls = [c for c in parsed["calls"][:6] if isinstance(c, dict) and c.get("tool")]
-                elif parsed.get("tool"):
-                    raw_calls = [{"tool": parsed.get("tool"), "args": parsed.get("args")}]
-
-                if raw_calls:
-                    thought = redactor.redact(str(parsed.get("thought") or ""))
-                    batch_outputs: list[str] = []
-                    per_call_budget = max(2500, 12000 // len(raw_calls))
-                    for call_idx, call_spec in enumerate(raw_calls, 1):
-                        tname = str(call_spec.get("tool") or "").strip()
-                        targs = call_spec.get("args") if isinstance(call_spec.get("args"), dict) else {}
-                        self._emit(
-                            ticket_id,
-                            "tool_call",
-                            {
-                                "step": step,
-                                "batch_index": call_idx,
-                                "batch_total": len(raw_calls),
-                                "tool": tname,
-                                "args": targs,
-                                "thought": thought if call_idx == 1 else "",
-                            },
+        with self.llm.open_session(cfg.ai) as llm_sess:
+            is_persistent = bool(getattr(llm_sess, "is_persistent", False))
+            for step in range(1, max_steps + 1):
+                self._emit(
+                    ticket_id,
+                    "llm_thinking",
+                    {"step": step, "max_steps": max_steps, "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model},
+                )
+                if (is_persistent and getattr(llm_sess, "turn_count", 0) > 0) or (
+                    not is_persistent and getattr(llm_sess, "conversation_id", "") and cfg.ai.backend == "agy_cli"
+                ):
+                    prompt_for_turn = transcript[-1]
+                else:
+                    prompt_for_turn = "\n\n---\n\n".join(transcript)
+                    if len(prompt_for_turn) > 400000:
+                        prompt_for_turn = (
+                            transcript[0][:80000]
+                            + "\n...[EARLIER STEPS COMPACTED]...\n"
+                            + "\n\n---\n\n".join(transcript[-8:])[-300000:]
                         )
-                        tool_res = toolkit.dispatch(tname, targs)
-                        self._emit(
-                            ticket_id,
-                            "tool_result",
-                            {
-                                "step": step,
-                                "tool": tname,
-                                "ok": bool(tool_res.get("ok")),
-                                "error": tool_res.get("error", ""),
-                            },
-                        )
-                        res_json = json.dumps(tool_res, ensure_ascii=False)
-                        if len(res_json) > per_call_budget:
-                            res_json = res_json[:per_call_budget] + "...[TRUNCATED]"
-                        step_tag = f"{step}" if len(raw_calls) == 1 else f"{step}.{call_idx}"
-                        batch_outputs.append(f"[第 {step_tag} 步工具结果 {tname}]:\n{res_json}")
 
-                    remaining = max_steps - step
-                    if remaining <= 0:
-                        budget_note = "[步数预算已用尽] 下一步将禁止再调用工具，准备总结。"
-                    elif remaining <= 2:
-                        budget_note = (
-                            f"[步数预算警告：已完成第 {step}/{max_steps} 步，仅剩 {remaining} 步！]"
-                            + (" 请立即完成最后必要的修改/验证并输出 `action: \"final\"`。" if mode == "bugfix" else " 请立即基于已获取的源码/手册证据输出完整 `action: \"final\"` 解答，不要再盲目搜索。")
-                        )
-                    else:
-                        budget_note = (
-                            f"[步数预算：已完成第 {step}/{max_steps} 步，剩余 {remaining} 步] "
-                            "请继续输出下一个严格 JSON 对象（可用 `tool_calls` 批量调用最多 6 个工具，或信息足够时直接输出 `final`）。"
-                        )
-                    transcript.append("\n\n".join(batch_outputs) + "\n\n" + budget_note)
-                    continue
+                resp = llm_sess.send_turn(sys_prompt, prompt_for_turn)
+                if not resp.ok and (getattr(llm_sess, "turn_count", 0) > 0 or getattr(llm_sess, "conversation_id", "")):
+                    llm_sess.close()
+                    if hasattr(llm_sess, "conversation_id"):
+                        llm_sess.conversation_id = ""
+                    full_prompt = "\n\n---\n\n".join(transcript)[-400000:]
+                    resp = llm_sess.send_turn(sys_prompt, full_prompt)
+                if not resp.ok:
+                    raise RuntimeError(resp.error or f"AI 引擎返回失败（model={resp.model}）")
 
-            # Accept final answer (or infer final if answer_markdown present)
-            if action == "final" or "answer_markdown" in parsed:
-                final_payload = parsed
-                break
+                parsed = resp.parsed or {}
+                action = str(parsed.get("action") or "").strip().lower()
 
-            # Fallback nudge if model omitted action field
-            if step == max_steps:
-                final_payload = {"action": "final", "answer_markdown": redactor.redact(resp.raw_text)}
-                break
-            transcript.append("格式提示：请严格输出包含 `action: \"tool_calls\"`、`action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
+                if action in ("tool_call", "tool_calls"):
+                    raw_calls: list[dict[str, Any]] = []
+                    if action == "tool_calls" and isinstance(parsed.get("calls"), list):
+                        raw_calls = [c for c in parsed["calls"][:8] if isinstance(c, dict) and c.get("tool")]
+                    elif parsed.get("tool"):
+                        raw_calls = [{"tool": parsed.get("tool"), "args": parsed.get("args")}]
 
-        if final_payload is None:
-            # Force one final tool-free synthesis turn so prior investigation is NEVER discarded!
-            self._emit(
-                ticket_id,
-                "llm_thinking",
-                {
-                    "step": max_steps,
-                    "max_steps": max_steps,
-                    "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model,
-                    "message": "已达探索步数上限，正在汇总前序已读取的源码证据并生成最终结论...",
-                },
-            )
-            synth_instruction = (
-                "【强制收尾指令】单次工具探索步数已达上限，严禁再输出 tool_call / tool_calls！"
-                "请严格基于前序已读取的源码与手册证据，立刻输出单个 `action: \"final\"` JSON 对象，清晰交代："
-                "1) 已查明的根因或现象解释；2) 给用户的明确处理/排查步骤；3) 若属于代码缺陷且本轮尚未来得及修改，明确说明尚未改动的具体文件与建议缩小范围重试的方向。"
-            )
-            transcript.append(synth_instruction)
-            try:
-                synth_prompt = transcript[-1] if (conv_id and cfg.ai.backend == "agy_cli") else "\n\n---\n\n".join(transcript)[-22000:]
-                s_resp = self.llm.chat_json(cfg.ai, sys_prompt, synth_prompt, conversation_id=conv_id)
-                if not s_resp.ok and conv_id:
-                    s_resp = self.llm.chat_json(cfg.ai, sys_prompt, "\n\n---\n\n".join(transcript)[-22000:], conversation_id="")
-                if s_resp.ok and isinstance(s_resp.parsed, dict) and s_resp.parsed.get("answer_markdown"):
-                    final_payload = s_resp.parsed
-                elif s_resp.ok and s_resp.raw_text:
-                    final_payload = {"action": "final", "answer_markdown": redactor.redact(s_resp.raw_text)}
-            except Exception:
-                pass
+                    if raw_calls:
+                        thought = redactor.redact(str(parsed.get("thought") or ""))
+                        batch_outputs: list[str] = []
+                        per_call_budget = max(24000, 120000 // len(raw_calls))
+                        for call_idx, call_spec in enumerate(raw_calls, 1):
+                            tname = str(call_spec.get("tool") or "").strip()
+                            targs = call_spec.get("args") if isinstance(call_spec.get("args"), dict) else {}
+                            self._emit(
+                                ticket_id,
+                                "tool_call",
+                                {
+                                    "step": step,
+                                    "batch_index": call_idx,
+                                    "batch_total": len(raw_calls),
+                                    "tool": tname,
+                                    "args": targs,
+                                    "thought": thought if call_idx == 1 else "",
+                                },
+                            )
+                            tool_res = toolkit.dispatch(tname, targs)
+                            self._emit(
+                                ticket_id,
+                                "tool_result",
+                                {
+                                    "step": step,
+                                    "tool": tname,
+                                    "ok": bool(tool_res.get("ok")),
+                                    "error": tool_res.get("error", ""),
+                                },
+                            )
+                            res_json = json.dumps(tool_res, ensure_ascii=False)
+                            if len(res_json) > per_call_budget:
+                                res_json = res_json[:per_call_budget] + "...[TRUNCATED]"
+                            step_tag = f"{step}" if len(raw_calls) == 1 else f"{step}.{call_idx}"
+                            batch_outputs.append(f"[第 {step_tag} 步工具结果 {tname}]:\n{res_json}")
+
+                        remaining = max_steps - step
+                        if remaining <= 0:
+                            budget_note = "[步数预算已用尽] 下一步将禁止再调用工具，准备总结。"
+                        elif remaining <= 2:
+                            budget_note = (
+                                f"[步数预算警告：已完成第 {step}/{max_steps} 步，仅剩 {remaining} 步！]"
+                                + (" 请立即完成最后必要的修改/验证并输出 `action: \"final\"`。" if mode == "bugfix" else " 请立即基于已获取的源码/手册证据输出完整 `action: \"final\"` 解答，不要再盲目搜索。")
+                            )
+                        else:
+                            budget_note = (
+                                f"[步数预算：已完成第 {step}/{max_steps} 步，剩余 {remaining} 步] "
+                                "请继续输出下一个严格 JSON 对象（可用 `tool_calls` 批量调用最多 8 个工具，或信息足够时直接输出 `final`）。"
+                            )
+                        transcript.append("\n\n".join(batch_outputs) + "\n\n" + budget_note)
+                        continue
+
+                # Accept final answer (or infer final if answer_markdown present)
+                if action == "final" or "answer_markdown" in parsed:
+                    final_payload = parsed
+                    break
+
+                # Fallback nudge if model omitted action field
+                if step == max_steps:
+                    final_payload = {"action": "final", "answer_markdown": redactor.redact(resp.raw_text)}
+                    break
+                transcript.append("格式提示：请严格输出包含 `action: \"tool_calls\"`、`action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
+
+            if final_payload is None:
+                # Force one final tool-free synthesis turn reusing the same 1M-ctx session!
+                self._emit(
+                    ticket_id,
+                    "llm_thinking",
+                    {
+                        "step": max_steps,
+                        "max_steps": max_steps,
+                        "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model,
+                        "message": "已达探索步数上限，正在汇总前序已读取的源码证据并生成最终结论...",
+                    },
+                )
+                synth_instruction = (
+                    "【强制收尾指令】单次工具探索步数已达上限，严禁再输出 tool_call / tool_calls！"
+                    "请严格基于前序已读取的源码与手册证据，立刻输出单个 `action: \"final\"` JSON 对象，清晰交代："
+                    "1) 已查明的根因或现象解释；2) 给用户的明确处理/排查步骤；3) 若属于代码缺陷且本轮尚未来得及修改，明确说明尚未改动的具体文件与建议缩小范围重试的方向。"
+                )
+                transcript.append(synth_instruction)
+                try:
+                    use_delta = (is_persistent and getattr(llm_sess, "turn_count", 0) > 0) or (
+                        not is_persistent and getattr(llm_sess, "conversation_id", "") and cfg.ai.backend == "agy_cli"
+                    )
+                    synth_prompt = transcript[-1] if use_delta else "\n\n---\n\n".join(transcript)[-400000:]
+                    s_resp = llm_sess.send_turn(sys_prompt, synth_prompt)
+                    if not s_resp.ok and use_delta:
+                        llm_sess.close()
+                        if hasattr(llm_sess, "conversation_id"):
+                            llm_sess.conversation_id = ""
+                        s_resp = llm_sess.send_turn(sys_prompt, "\n\n---\n\n".join(transcript)[-400000:])
+                    if s_resp.ok and isinstance(s_resp.parsed, dict) and s_resp.parsed.get("answer_markdown"):
+                        final_payload = s_resp.parsed
+                    elif s_resp.ok and s_resp.raw_text:
+                        final_payload = {"action": "final", "answer_markdown": redactor.redact(s_resp.raw_text)}
+                except Exception:
+                    pass
 
         if final_payload is None:
             final_payload = {
@@ -694,12 +707,12 @@ class SupportAgentService:
     ) -> dict[str, Any]:
         """Independent zero-history AI code review gate before hands-free GitHub publishing."""
         review_input = (
-            f"用户原始反馈：\n{user_prompt[:1500]}\n\n"
-            f"修复引擎根因说明：{root_cause[:600]}\n"
-            f"修复摘要：{fix_summary[:600]}\n"
+            f"用户原始反馈：\n{user_prompt[:8000]}\n\n"
+            f"修复引擎根因说明：{root_cause[:4000]}\n"
+            f"修复摘要：{fix_summary[:4000]}\n"
             f"7 大门禁核验结果：{verify_summary}\n"
             f"变更文件列表：{', '.join(changed_files)}\n\n"
-            f"完整 Unified Diff（最多前 12000 字）：\n{diff_text[:12000]}\n\n"
+            f"完整 Unified Diff（最多前 100000 字）：\n{diff_text[:100000]}\n\n"
             "请以独立审核官身份严格审查，输出单个 JSON 对象："
             '{"approved": true/false, "risk_level": "low|medium|high", "review_summary": "...", "issues": []}'
         )

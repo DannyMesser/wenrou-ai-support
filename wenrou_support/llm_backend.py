@@ -556,6 +556,312 @@ def _parse_agy_envelope(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+class PersistentAgySession:
+    """Persistent hardened `agy --input-format stream-json --output-format stream-json` session.
+
+    Streams arbitrarily large prompts over stdin (bypassing the 32 KB Windows command-line ceiling
+    and unlocking Gemini Neon's full 1M-token context window) while preserving the exact same
+    58-tool deny-all lockdown, empty scratch cwd, `--disable-slash-commands`, `--sandbox`, and
+    sanitized environment as single-shot mode.
+    """
+
+    def __init__(self, ai_cfg: AIConfig, *, timeout_s: int | None = None) -> None:
+        self.ai_cfg = ai_cfg
+        self.model = (ai_cfg.model or "gemini-4-neon-medium").strip()
+        self.effort = (ai_cfg.effort or "").strip().lower()
+        self.default_timeout_s = max(15, int(timeout_s if timeout_s is not None else (ai_cfg.timeout_s or 300)))
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._jail_dir: str | None = None
+        self._settings_path: Path | None = None
+        self._stderr_lines: list[str] = []
+        self._stderr_thread: threading.Thread | None = None
+        self.conversation_id: str = ""
+        self.turn_count: int = 0
+
+    def __enter__(self) -> "PersistentAgySession":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def _ensure_started(self, timeout_s: int) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        self.close()
+        exe = resolve_agy_executable()
+        if not exe:
+            raise RuntimeError("Antigravity CLI (agy) executable not found")
+        self._jail_dir = tempfile.mkdtemp(prefix="wra_agy_jail_")
+        lockdown_payload = build_agy_lockdown_settings()
+        fd, settings_name = tempfile.mkstemp(
+            prefix=f"wra_agy_settings_{os.getpid()}_{threading.get_ident()}_",
+            suffix=".json",
+        )
+        self._settings_path = Path(settings_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(lockdown_payload, fh, ensure_ascii=False, indent=2)
+
+        cmd: list[str] = [exe, "--model", self.model]
+        if _should_pass_effort(self.model, self.effort):
+            cmd.extend(["--effort", self.effort])
+        cmd.extend(
+            [
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--sandbox",
+                "--settings",
+                str(self._settings_path),
+                "--print-timeout",
+                f"{max(30, int(timeout_s))}s",
+            ]
+        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": self._jail_dir,
+            "env": build_sanitized_env(),
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            popen_kwargs["creationflags"] = flags
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        self._stderr_lines = []
+        self._proc = subprocess.Popen(cmd, **popen_kwargs)
+
+        def _drain_stderr(stream: Any, sink: list[str]) -> None:
+            try:
+                for ln in stream:
+                    if len(sink) < 80:
+                        sink.append(ln.rstrip())
+            except Exception:
+                pass
+
+        self._stderr_thread = threading.Thread(
+            target=_drain_stderr,
+            args=(self._proc.stderr, self._stderr_lines),
+            daemon=True,
+        )
+        self._stderr_thread.start()
+        self.turn_count = 0
+
+    def send_turn(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        timeout_s: int | None = None,
+    ) -> LLMResponse:
+        t0 = time.perf_counter()
+        eff_timeout = max(15, int(timeout_s if timeout_s is not None else self.default_timeout_s))
+        with self._lock:
+            try:
+                self._ensure_started(eff_timeout)
+            except Exception as exc:
+                return LLMResponse(
+                    ok=False,
+                    parsed={},
+                    raw_text="",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    error=str(exc),
+                )
+            proc = self._proc
+            assert proc is not None and proc.stdin is not None and proc.stdout is not None
+            resuming = self.turn_count > 0
+            prompt_text = _build_agy_prompt(system_prompt, user_prompt, resuming=resuming)
+            ndjson_line = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
+
+            timed_out = threading.Event()
+
+            def _on_timeout() -> None:
+                timed_out.set()
+                _terminate_process_tree(proc)
+
+            hard_wait = eff_timeout + min(30, max(10, eff_timeout // 4))
+            timer = threading.Timer(hard_wait, _on_timeout)
+            timer.daemon = True
+            timer.start()
+            try:
+                proc.stdin.write(ndjson_line)
+                proc.stdin.flush()
+                result_obj: dict[str, Any] | None = None
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("conversation_id") and not self.conversation_id:
+                        self.conversation_id = str(ev["conversation_id"]).strip()
+                    if ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                        result_obj = ev["result"]
+                        break
+            except Exception as exc:
+                self.close()
+                return LLMResponse(
+                    ok=False,
+                    parsed={},
+                    raw_text="",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    error=f"agy stream-json error: {exc}",
+                )
+            finally:
+                timer.cancel()
+
+            if timed_out.is_set():
+                self.close()
+                return LLMResponse(
+                    ok=False,
+                    parsed={},
+                    raw_text="",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    error=f"agy CLI timed out after {eff_timeout}s",
+                )
+
+            if result_obj is None:
+                stderr_tail = " | ".join(self._stderr_lines[-5:])[:300]
+                self.close()
+                return LLMResponse(
+                    ok=False,
+                    parsed={},
+                    raw_text="",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    error=stderr_tail or "agy stream-json closed before emitting result",
+                )
+
+            self.turn_count += 1
+            if result_obj.get("conversation_id"):
+                self.conversation_id = str(result_obj["conversation_id"]).strip()
+            usage = dict(result_obj["usage"]) if isinstance(result_obj.get("usage"), dict) else {}
+            status_upper = str(result_obj.get("status") or "").strip().upper()
+            resp_field = result_obj.get("response")
+            if status_upper == "ERROR" and not resp_field:
+                err_msg = str(result_obj.get("error") or "agy returned ERROR")
+                return LLMResponse(
+                    ok=False,
+                    parsed={},
+                    raw_text="",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    usage=usage,
+                    error=err_msg,
+                )
+            if isinstance(resp_field, dict):
+                return LLMResponse(
+                    ok=True,
+                    parsed=resp_field,
+                    raw_text=json.dumps(resp_field, ensure_ascii=False),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    usage=usage,
+                )
+            raw_text = str(resp_field or "")
+            try:
+                parsed = extract_json_object(raw_text)
+                return LLMResponse(
+                    ok=True,
+                    parsed=parsed,
+                    raw_text=raw_text,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    usage=usage,
+                )
+            except ValueError as exc:
+                return LLMResponse(
+                    ok=False,
+                    parsed={},
+                    raw_text=raw_text,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    backend="agy_cli",
+                    model=self.model,
+                    conversation_id=self.conversation_id,
+                    usage=usage,
+                    error=str(exc),
+                )
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+        if self._settings_path is not None:
+            try:
+                self._settings_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._settings_path = None
+        if self._jail_dir is not None:
+            shutil.rmtree(self._jail_dir, ignore_errors=True)
+            self._jail_dir = None
+
+
+class _FallbackLLMSession:
+    """Session adapter delegating to HardenedLLMClient.chat_json (for mocks & openai_compat)."""
+
+    def __init__(self, client: "HardenedLLMClient", ai_cfg: AIConfig) -> None:
+        self._client = client
+        self._ai_cfg = ai_cfg
+        self.conversation_id = ""
+        self.is_persistent = False
+
+    def __enter__(self) -> "_FallbackLLMSession":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def send_turn(self, system_prompt: str, user_prompt: str, *, timeout_s: int | None = None) -> LLMResponse:
+        resp = self._client.chat_json(
+            self._ai_cfg,
+            system_prompt,
+            user_prompt,
+            conversation_id=self.conversation_id,
+            timeout_s=timeout_s,
+        )
+        if resp.conversation_id:
+            self.conversation_id = resp.conversation_id
+        return resp
+
+    def close(self) -> None:
+        pass
+
+
 class HardenedLLMClient:
     """Thread-safe LLM client enforcing strict tool lockdown for agy CLI and clean HTTP for local LLMs."""
 
@@ -600,7 +906,18 @@ class HardenedLLMClient:
             "cli_sandbox_flag": True,
             "isolated_scratch_cwd": True,
             "sanitized_env": True,
+            "transport": "stream-json-stdin",
+            "context_window_tokens": 1048576,
         }
+
+    def open_session(self, ai_cfg: AIConfig, *, timeout_s: int | None = None) -> Any:
+        """Open a multi-turn session; uses persistent stream-json stdin for real agy CLI (1M ctx)."""
+        backend = (ai_cfg.backend or "agy_cli").strip().lower()
+        if backend == "agy_cli" and self._cli_runner is None:
+            sess = PersistentAgySession(ai_cfg, timeout_s=timeout_s)
+            sess.is_persistent = True  # type: ignore[attr-defined]
+            return sess
+        return _FallbackLLMSession(self, ai_cfg)
 
     def chat_json(
         self,
@@ -760,6 +1077,12 @@ class HardenedLLMClient:
         conversation_id: str,
         timeout_s: int,
     ) -> LLMResponse:
+        # Real agy CLI without custom test runner uses stream-json stdin so arbitrarily large
+        # prompts (up to 1M tokens) never hit Windows 32 KB command-line truncation.
+        if self._cli_runner is None and not conversation_id:
+            with PersistentAgySession(ai_cfg, timeout_s=timeout_s) as sess:
+                return sess.send_turn(system_prompt, user_prompt, timeout_s=timeout_s)
+
         t0 = time.perf_counter()
         model = (ai_cfg.model or "gemini-4-neon-medium").strip()
         effort = (ai_cfg.effort or "").strip().lower()

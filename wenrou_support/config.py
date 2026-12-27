@@ -80,9 +80,9 @@ class AIConfig:
     backend: str = "agy_cli"  # "agy_cli" | "openai_compat"
     model: str = "gemini-4-neon-medium"
     effort: str = "medium"
-    timeout_s: int = 120
-    max_steps_qa: int = 10
-    max_steps_fix: int = 22
+    timeout_s: int = 300
+    max_steps_qa: int = 24
+    max_steps_fix: int = 50
     openai_base_url: str = "http://127.0.0.1:8080/v1"
     openai_model: str = "qwen4-35b-a3b-ud-q4_k_xl"
     openai_api_key: str = ""
@@ -112,7 +112,7 @@ class PublishingConfig:
     release_asset_prefix: str = "WenRouMaoXian"
     build_installer: bool = True
     upload_github_release: bool = True
-    verify_timeout_s: int = 420
+    verify_timeout_s: int = 600
 
 
 @dataclass
@@ -146,9 +146,9 @@ class AppConfig:
             backend=backend,
             model=str(ai_raw.get("model") or "gemini-4-neon-medium").strip(),
             effort=str(ai_raw.get("effort") or "medium").strip().lower(),
-            timeout_s=max(15, min(600, int(ai_raw.get("timeout_s", 120) or 120))),
-            max_steps_qa=max(1, min(30, int(ai_raw.get("max_steps_qa", 10) or 10))),
-            max_steps_fix=max(2, min(40, int(ai_raw.get("max_steps_fix", 22) or 22))),
+            timeout_s=max(15, min(900, int(ai_raw.get("timeout_s", 300) or 300))),
+            max_steps_qa=max(1, min(60, int(ai_raw.get("max_steps_qa", 24) or 24))),
+            max_steps_fix=max(2, min(100, int(ai_raw.get("max_steps_fix", 50) or 50))),
             openai_base_url=str(ai_raw.get("openai_base_url") or "http://127.0.0.1:8080/v1").strip(),
             openai_model=str(ai_raw.get("openai_model") or "qwen4-35b-a3b-ud-q4_k_xl").strip(),
             openai_api_key=str(ai_raw.get("openai_api_key") or "").strip(),
@@ -174,7 +174,7 @@ class AppConfig:
             release_asset_prefix=str(pub_raw.get("release_asset_prefix") or "WenRouMaoXian").strip(),
             build_installer=bool(pub_raw.get("build_installer", True)),
             upload_github_release=bool(pub_raw.get("upload_github_release", True)),
-            verify_timeout_s=max(60, min(1800, int(pub_raw.get("verify_timeout_s", 420) or 420))),
+            verify_timeout_s=max(60, min(1800, int(pub_raw.get("verify_timeout_s", 600) or 600))),
         )
         return cls(
             app_name=str(src.get("app_name") or "温柔冒险 AI 助手与自动修 Bug 工作台").strip(),

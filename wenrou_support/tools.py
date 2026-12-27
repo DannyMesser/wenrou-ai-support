@@ -10,9 +10,10 @@ from typing import Any
 
 from .security import OutputRedactor, SecurityViolation, WorkspaceJail, build_sanitized_env
 
-_MAX_READ_LINES = 400
-_MAX_FILE_BYTES = 512 * 1024
-_MAX_SEARCH_HITS = 40
+_MAX_READ_LINES = 800
+_MAX_READ_BYTES = 46080
+_MAX_FILE_BYTES = 4 * 1024 * 1024
+_MAX_SEARCH_HITS = 120
 _SAFE_TEST_RE = re.compile(
     r"^(?:tests/test_[A-Za-z0-9_]+\.py|device_center/test_[A-Za-z0-9_]+\.(?:py|cjs)|results_ui/(?:test_[A-Za-z0-9_]+\.py|panel\.test\.cjs))$"
 )
@@ -150,10 +151,10 @@ class SandboxedToolkit:
 
     def tool_schemas_prompt(self) -> str:
         base = [
-            '- list_files(scope="source"|"docs", subdir="", pattern="*", max_files=120): 列出温柔冒险工作区内受许可的相对文件路径。',
-            '- search_code(scope="source"|"docs", query="关键词", subdir="", max_hits=25): 在温柔冒险源码或公开手册中安全检索关键词/正则。',
-            '- read_file(scope="source"|"docs", rel_path="相对路径", start_line=1, end_line=220): 按行号读取受许可的文本文件（单次最多 400 行）。',
-            '- git_log(limit=10): 查看温柔冒险最近 commit 摘要。',
+            '- list_files(scope="source"|"docs", subdir="", pattern="*", max_files=300): 列出温柔冒险工作区内受许可的相对文件路径。',
+            '- search_code(scope="source"|"docs", query="关键词", subdir="", max_hits=60): 在温柔冒险源码或公开手册中安全检索关键词/正则。',
+            '- read_file(scope="source"|"docs", rel_path="相对路径", start_line=1, end_line=400): 按行号读取受许可的文本文件（单次最多 800 行 / 46 KB，与本地对齐）。',
+            '- git_log(limit=15): 查看温柔冒险最近 commit 摘要。',
         ]
         if self.allow_write:
             base.extend(
@@ -201,10 +202,10 @@ class SandboxedToolkit:
                 for _, blk in scored[:3]:
                     doc_hits.append(f"--- docs/{fname} ---\n{blk}")
             if doc_hits:
-                sections.append("[手册高相关摘录]\n" + "\n\n".join(doc_hits)[:4500])
+                sections.append("[手册高相关摘录]\n" + "\n\n".join(doc_hits)[:20000])
 
         # 2. Source repository overview & keyword hits
-        src_files = self.jail.iter_safe_files("source", max_files=300)
+        src_files = self.jail.iter_safe_files("source", max_files=800)
         ver_str = ""
         try:
             vp = self.jail.resolve_path("source", "VERSION.txt", for_write=False)
@@ -221,23 +222,23 @@ class SandboxedToolkit:
             + (f"dev_modules/*.py ({len(dev_py_files)}): {', '.join(dev_py_files[:90])}\n" if dev_py_files else "")
             + (f"control_panel/* ({len(cp_files)}): {', '.join(cp_files[:40])}" if cp_files else "")
         )
-        glog = self._git_log(limit=8)
+        glog = self._git_log(limit=15)
         if glog.get("ok") and glog.get("commits"):
-            sections.append("[最近 8 条源码提交]\n" + "\n".join(glog["commits"]))
+            sections.append("[最近 15 条源码提交]\n" + "\n".join(glog["commits"]))
 
         # Match filenames first
-        matched_names = [f for f in src_files if any(kw.lower() in f.lower() for kw in keywords)][:20]
+        matched_names = [f for f in src_files if any(kw.lower() in f.lower() for kw in keywords)][:40]
         if matched_names:
             sections.append("[文件名命中]: " + ", ".join(matched_names))
 
-        # Quick code grep for top 4 keywords
+        # Quick code grep for top 6 keywords
         code_hits: list[str] = []
-        for kw in keywords[:4]:
-            res = self._search_code("source", kw, "", 6)
+        for kw in keywords[:6]:
+            res = self._search_code("source", kw, "", 12)
             for h in res.get("hits", []):
                 code_hits.append(f"{h['file']}:{h['line']}: {h['text']}")
         if code_hits:
-            sections.append("[源码快速预检命中]\n" + "\n".join(code_hits[:20])[:3000])
+            sections.append("[源码快速预检命中]\n" + "\n".join(code_hits[:60])[:16000])
 
         return self._r("\n\n".join(sections))
 
@@ -295,7 +296,7 @@ class SandboxedToolkit:
             return {"ok": False, "error": self._r(str(exc))}
 
     def _list_files(self, scope: str, subdir: str, pattern: str, max_files: int) -> dict[str, Any]:
-        cap = max(1, min(300, max_files))
+        cap = max(1, min(1000, max_files))
         files = self.jail.iter_safe_files(scope, subdir=subdir, pattern=pattern, max_files=cap)
         return {"ok": True, "scope": scope, "count": len(files), "files": files}
 
@@ -312,7 +313,7 @@ class SandboxedToolkit:
             except re.error:
                 regex_obj = None
         hits: list[dict[str, Any]] = []
-        for rel in self.jail.iter_safe_files(scope, subdir=subdir, max_files=400):
+        for rel in self.jail.iter_safe_files(scope, subdir=subdir, max_files=1000):
             try:
                 p = self.jail.resolve_path(scope, rel, for_write=False)
                 if not p.is_file() or p.stat().st_size > _MAX_FILE_BYTES:
@@ -323,7 +324,7 @@ class SandboxedToolkit:
             for idx, line in enumerate(text.splitlines(), 1):
                 matched = bool(regex_obj.search(line)) if regex_obj is not None else (q_low in line.lower())
                 if matched:
-                    hits.append({"file": rel, "line": idx, "text": self._r(line.strip()[:220])})
+                    hits.append({"file": rel, "line": idx, "text": self._r(line.strip()[:320])})
                     if len(hits) >= cap:
                         return {"ok": True, "scope": scope, "query": q, "truncated": True, "hits": hits}
         return {"ok": True, "scope": scope, "query": q, "truncated": False, "hits": hits}
@@ -338,14 +339,27 @@ class SandboxedToolkit:
         total = len(lines)
         s = max(1, int(start_line))
         e = min(total, max(s, int(end_line)), s + _MAX_READ_LINES - 1)
-        numbered = [f"{i}: {lines[i - 1]}" for i in range(s, e + 1)]
+        numbered: list[str] = []
+        used_bytes = 0
+        actual_end = s - 1
+        truncated_by_bytes = False
+        for i in range(s, e + 1):
+            row = f"{i}: {lines[i - 1]}"
+            row_bytes = len(row.encode("utf-8")) + 1
+            if numbered and used_bytes + row_bytes > _MAX_READ_BYTES:
+                truncated_by_bytes = True
+                break
+            numbered.append(row)
+            used_bytes += row_bytes
+            actual_end = i
         return {
             "ok": True,
             "scope": scope,
             "rel_path": rel_path.replace("\\", "/"),
             "start_line": s,
-            "end_line": e,
+            "end_line": max(s, actual_end),
             "total_lines": total,
+            "truncated_by_bytes": truncated_by_bytes,
             "content": self._r("\n".join(numbered)),
         }
 
@@ -389,8 +403,8 @@ class SandboxedToolkit:
         return {
             "ok": True,
             "changed_files": changed,
-            "diff": self._r(diff_text[:12000]),
-            "truncated": len(diff_text) > 12000,
+            "diff": self._r(diff_text[:80000]),
+            "truncated": len(diff_text) > 80000,
         }
 
     def _run_targeted_test(self, test_file: str) -> dict[str, Any]:
@@ -417,7 +431,7 @@ class SandboxedToolkit:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=90,
+            timeout=180,
             creationflags=_popen_flags(),
         )
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
@@ -425,5 +439,5 @@ class SandboxedToolkit:
             "ok": r.returncode == 0,
             "returncode": int(r.returncode),
             "test_file": norm,
-            "output": self._r(out[-4000:]),
+            "output": self._r(out[-24000:]),
         }
