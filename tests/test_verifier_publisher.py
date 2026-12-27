@@ -268,6 +268,7 @@ class TestReleaseVerifier(unittest.TestCase):
         raw = (
             "FAIL: test_a (test_mod_one.Case.test_a)\n"
             "ERROR: test_b (test_mod_two.Case.test_b)\n"
+            "ERROR: test_license_system_v133 (unittest.loader._FailedTest.test_license_system_v133)\n"
         )
         parsed = parse_unittest_failures(raw)
         self.assertEqual(
@@ -275,6 +276,7 @@ class TestReleaseVerifier(unittest.TestCase):
             {
                 "test_mod_one": {"test_mod_one.Case.test_a"},
                 "test_mod_two": {"test_mod_two.Case.test_b"},
+                "test_license_system_v133": {"unittest.loader._FailedTest.test_license_system_v133"},
             },
         )
 
