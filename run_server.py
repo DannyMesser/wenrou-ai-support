@@ -29,9 +29,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--host", default=None, help="Override bind host")
     parser.add_argument("--port", type=int, default=None, help="Override bind port")
+    parser.add_argument("--log-file", default=None, help="Optional UTF-8 log file (recommended under pythonw.exe)")
     parser.add_argument("--open", action="store_true", help="Open browser UI on startup")
     parser.add_argument("--selfcheck", action="store_true", help="Verify config, sandbox jail, and agy CLI then exit")
     args = parser.parse_args(argv)
+
+    if args.log_file:
+        lf = Path(args.log_file)
+        lf.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lf, "a", encoding="utf-8", buffering=1)
+        sys.stdout = fh
+        sys.stderr = fh
+    elif sys.stdout is None or sys.stderr is None:
+        devnull = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = devnull
+        if sys.stderr is None:
+            sys.stderr = devnull
 
     cfg_path = Path(args.config)
     if not cfg_path.is_file():
