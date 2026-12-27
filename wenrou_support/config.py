@@ -81,8 +81,8 @@ class AIConfig:
     model: str = "gemini-4-neon-medium"
     effort: str = "medium"
     timeout_s: int = 120
-    max_steps_qa: int = 6
-    max_steps_fix: int = 14
+    max_steps_qa: int = 10
+    max_steps_fix: int = 22
     openai_base_url: str = "http://127.0.0.1:8080/v1"
     openai_model: str = "qwen4-35b-a3b-ud-q4_k_xl"
     openai_api_key: str = ""
@@ -147,8 +147,8 @@ class AppConfig:
             model=str(ai_raw.get("model") or "gemini-4-neon-medium").strip(),
             effort=str(ai_raw.get("effort") or "medium").strip().lower(),
             timeout_s=max(15, min(600, int(ai_raw.get("timeout_s", 120) or 120))),
-            max_steps_qa=max(1, min(20, int(ai_raw.get("max_steps_qa", 6) or 6))),
-            max_steps_fix=max(2, min(30, int(ai_raw.get("max_steps_fix", 14) or 14))),
+            max_steps_qa=max(1, min(30, int(ai_raw.get("max_steps_qa", 10) or 10))),
+            max_steps_fix=max(2, min(40, int(ai_raw.get("max_steps_fix", 22) or 22))),
             openai_base_url=str(ai_raw.get("openai_base_url") or "http://127.0.0.1:8080/v1").strip(),
             openai_model=str(ai_raw.get("openai_model") or "qwen4-35b-a3b-ud-q4_k_xl").strip(),
             openai_api_key=str(ai_raw.get("openai_api_key") or "").strip(),

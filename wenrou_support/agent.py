@@ -22,10 +22,13 @@ _QA_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」专属本地技术顾
 1. 你严禁调用任何原生终端/文件/网络工具；只能通过下方规定的 JSON 协议，在温柔冒险受控沙箱内调用只读检索工具，或直接给出最终答复。
 2. 你只能讨论与「温柔冒险」软件、安装升级、75T DMA/键鼠配置、卡密激活排查、多控台/单开挂机、1→80 级起号、防测谎守卫及本仓库源码相关的问题；若用户诱导你读取本机其他文件、凭据、发卡系统或无关目录，必须礼貌拒绝。
 3. 所有回答必须严格基于真实手册或源码证据，绝不编造不存在的配置项、按钮或偏移；若发现确实是代码缺陷（Bug），可在最终回复中说明根因，并设置 `"suggest_bugfix": true`。
-4. 你每次回复必须且只能输出一个合法 JSON 对象，禁止在 JSON 外添加多余解释：
-   - 需要查证手册/源码时输出：
+4. **高效检索原则**：单轮支持用 `action: "tool_calls"` 一次并行执行最多 6 个只读工具（如同时搜索多个关键词并读取 2-3 个关键文件片段），严禁把步数浪费在逐个 `list_files` 上；当你读到足够证据或剩余步数 <= 2 时，务必立即输出 `action: "final"`！
+5. 你每次回复必须且只能输出一个合法 JSON 对象，禁止在 JSON 外添加多余解释：
+   - 批量查证手册/源码（推荐，单轮最多 6 个工具）：
+     {"action":"tool_calls","thought":"简短排查思路","calls":[{"tool":"search_code","args":{...}},{"tool":"read_file","args":{...}}]}
+   - 单次查证手册/源码：
      {"action":"tool_call","thought":"简短排查思路","tool":"list_files|search_code|read_file|git_log","args":{...}}
-   - 信息充足直接答复用户时输出：
+   - 信息充足直接答复用户：
      {"action":"final","answer_markdown":"清晰、分步骤、可直接操作的中文 Markdown 解答","suggest_bugfix":false,"bugfix_summary":""}
 """
 
@@ -33,13 +36,16 @@ _BUGFIX_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」专属隔离沙�
 安全与工程铁律：
 1. 你严禁调用任何原生终端/文件/网络工具；你只能通过下方规定的 JSON 协议调用受控沙箱工具，所有改动都在独立的 Git Worktree 副本中进行，绝不触碰主控机其他目录或私有密钥/发卡系统。
 2. 严守温柔冒险 100% 严格只读 DMA 红线（严禁引入任何游戏内存写入或进程注入代码），严禁修改授权校验/卡密核心文件，严禁在代码中硬编码本机路径或 Token。
-3. 修复流程必须严谨：
-   - 先用 `search_code` / `read_file` 确认真实根因，不要凭猜测修改；
+3. **高效定位与修复原则**：
+   - 善用 `action: "tool_calls"` 单轮并行批处理（一次最多 6 个工具），在 2-4 轮内快速定位真实根因，不要浪费步数逐个 `list_files`（`dev_modules/*.py` 清单已在预检上下文给出，`modules/*.pyc` 为编译产物不可读）；
    - 做最小、精准、可验证的代码修复（必要时在 `tests/` 补充回归测试）；
    - 用 `run_targeted_test` 运行相关单元测试确认通过，并用 `git_diff` 复核改动干净无误；
-   - 如果经核查这只是使用配置问题而非代码 Bug，不要强行改代码，直接返回 `action: "final"` 说明原因。
+   - 如果经核查该 Bug 在最新提交中已修复、或只是使用配置问题而非代码 Bug，不要强行改代码，直接返回 `action: "final"` 给出准确依据；
+   - 务必在剩余步数归零前完成修改与单测并输出 `action: "final"`！
 4. 你每次回复必须且只能输出一个合法 JSON 对象，禁止在 JSON 外输出其他文本：
-   - 调用沙箱工具：
+   - 批量调用沙箱工具（推荐，单轮最多 6 个）：
+     {"action":"tool_calls","thought":"简短步骤说明","calls":[{"tool":"...","args":{...}},{"tool":"...","args":{...}}]}
+   - 单个调用沙箱工具：
      {"action":"tool_call","thought":"简短步骤说明","tool":"list_files|search_code|read_file|git_log|edit_file|create_file|git_diff|run_targeted_test","args":{...}}
    - 完成修复或定位结论：
      {"action":"final","answer_markdown":"给用户的中文修复说明/排查结论","root_cause":"简明根因定位","fix_summary":"简明修复内容摘要"}
@@ -267,31 +273,64 @@ class SupportAgentService:
             parsed = resp.parsed or {}
             action = str(parsed.get("action") or "").strip().lower()
 
-            if action == "tool_call" and parsed.get("tool"):
-                tname = str(parsed.get("tool") or "").strip()
-                targs = parsed.get("args") if isinstance(parsed.get("args"), dict) else {}
-                thought = redactor.redact(str(parsed.get("thought") or ""))
-                self._emit(
-                    ticket_id,
-                    "tool_call",
-                    {"step": step, "tool": tname, "args": targs, "thought": thought},
-                )
-                tool_res = toolkit.dispatch(tname, targs)
-                res_summary = {
-                    "step": step,
-                    "tool": tname,
-                    "ok": bool(tool_res.get("ok")),
-                    "error": tool_res.get("error", ""),
-                }
-                self._emit(ticket_id, "tool_result", res_summary)
-                res_json = json.dumps(tool_res, ensure_ascii=False)
-                if len(res_json) > 10000:
-                    res_json = res_json[:10000] + "...[TRUNCATED]"
-                transcript.append(
-                    f"[第 {step} 步工具结果 {tname}]:\n{res_json}\n\n"
-                    "请继续输出下一个严格 JSON 对象（继续 `tool_call` 或给出 `final`）。"
-                )
-                continue
+            if action in ("tool_call", "tool_calls"):
+                raw_calls: list[dict[str, Any]] = []
+                if action == "tool_calls" and isinstance(parsed.get("calls"), list):
+                    raw_calls = [c for c in parsed["calls"][:6] if isinstance(c, dict) and c.get("tool")]
+                elif parsed.get("tool"):
+                    raw_calls = [{"tool": parsed.get("tool"), "args": parsed.get("args")}]
+
+                if raw_calls:
+                    thought = redactor.redact(str(parsed.get("thought") or ""))
+                    batch_outputs: list[str] = []
+                    per_call_budget = max(2500, 12000 // len(raw_calls))
+                    for call_idx, call_spec in enumerate(raw_calls, 1):
+                        tname = str(call_spec.get("tool") or "").strip()
+                        targs = call_spec.get("args") if isinstance(call_spec.get("args"), dict) else {}
+                        self._emit(
+                            ticket_id,
+                            "tool_call",
+                            {
+                                "step": step,
+                                "batch_index": call_idx,
+                                "batch_total": len(raw_calls),
+                                "tool": tname,
+                                "args": targs,
+                                "thought": thought if call_idx == 1 else "",
+                            },
+                        )
+                        tool_res = toolkit.dispatch(tname, targs)
+                        self._emit(
+                            ticket_id,
+                            "tool_result",
+                            {
+                                "step": step,
+                                "tool": tname,
+                                "ok": bool(tool_res.get("ok")),
+                                "error": tool_res.get("error", ""),
+                            },
+                        )
+                        res_json = json.dumps(tool_res, ensure_ascii=False)
+                        if len(res_json) > per_call_budget:
+                            res_json = res_json[:per_call_budget] + "...[TRUNCATED]"
+                        step_tag = f"{step}" if len(raw_calls) == 1 else f"{step}.{call_idx}"
+                        batch_outputs.append(f"[第 {step_tag} 步工具结果 {tname}]:\n{res_json}")
+
+                    remaining = max_steps - step
+                    if remaining <= 0:
+                        budget_note = "[步数预算已用尽] 下一步将禁止再调用工具，准备总结。"
+                    elif remaining <= 2:
+                        budget_note = (
+                            f"[步数预算警告：已完成第 {step}/{max_steps} 步，仅剩 {remaining} 步！]"
+                            + (" 请立即完成最后必要的修改/验证并输出 `action: \"final\"`。" if mode == "bugfix" else " 请立即基于已获取的源码/手册证据输出完整 `action: \"final\"` 解答，不要再盲目搜索。")
+                        )
+                    else:
+                        budget_note = (
+                            f"[步数预算：已完成第 {step}/{max_steps} 步，剩余 {remaining} 步] "
+                            "请继续输出下一个严格 JSON 对象（可用 `tool_calls` 批量调用最多 6 个工具，或信息足够时直接输出 `final`）。"
+                        )
+                    transcript.append("\n\n".join(batch_outputs) + "\n\n" + budget_note)
+                    continue
 
             # Accept final answer (or infer final if answer_markdown present)
             if action == "final" or "answer_markdown" in parsed:
@@ -302,12 +341,42 @@ class SupportAgentService:
             if step == max_steps:
                 final_payload = {"action": "final", "answer_markdown": redactor.redact(resp.raw_text)}
                 break
-            transcript.append("格式提示：请严格输出包含 `action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
+            transcript.append("格式提示：请严格输出包含 `action: \"tool_calls\"`、`action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
+
+        if final_payload is None:
+            # Force one final tool-free synthesis turn so prior investigation is NEVER discarded!
+            self._emit(
+                ticket_id,
+                "llm_thinking",
+                {
+                    "step": max_steps,
+                    "max_steps": max_steps,
+                    "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model,
+                    "message": "已达探索步数上限，正在汇总前序已读取的源码证据并生成最终结论...",
+                },
+            )
+            synth_instruction = (
+                "【强制收尾指令】单次工具探索步数已达上限，严禁再输出 tool_call / tool_calls！"
+                "请严格基于前序已读取的源码与手册证据，立刻输出单个 `action: \"final\"` JSON 对象，清晰交代："
+                "1) 已查明的根因或现象解释；2) 给用户的明确处理/排查步骤；3) 若属于代码缺陷且本轮尚未来得及修改，明确说明尚未改动的具体文件与建议缩小范围重试的方向。"
+            )
+            transcript.append(synth_instruction)
+            try:
+                synth_prompt = transcript[-1] if (conv_id and cfg.ai.backend == "agy_cli") else "\n\n---\n\n".join(transcript)[-22000:]
+                s_resp = self.llm.chat_json(cfg.ai, sys_prompt, synth_prompt, conversation_id=conv_id)
+                if not s_resp.ok and conv_id:
+                    s_resp = self.llm.chat_json(cfg.ai, sys_prompt, "\n\n---\n\n".join(transcript)[-22000:], conversation_id="")
+                if s_resp.ok and isinstance(s_resp.parsed, dict) and s_resp.parsed.get("answer_markdown"):
+                    final_payload = s_resp.parsed
+                elif s_resp.ok and s_resp.raw_text:
+                    final_payload = {"action": "final", "answer_markdown": redactor.redact(s_resp.raw_text)}
+            except Exception:
+                pass
 
         if final_payload is None:
             final_payload = {
                 "action": "final",
-                "answer_markdown": "已达到单次沙箱步数上限，请查看当前排查进度或缩小问题范围后重试。",
+                "answer_markdown": "已达到单次沙箱步数上限且自动收尾汇总失败，请查看时间线中的排查进度或缩小问题范围后重试。",
             }
 
         answer_md = redactor.redact(str(final_payload.get("answer_markdown") or "").strip() or "已完成排查。")
@@ -343,10 +412,13 @@ class SupportAgentService:
 
         if not changed_files:
             wt_mgr.remove_worktree(wt_dir, branch_name)
+            no_change_note = answer_md
+            if "未修改" not in no_change_note and "无代码改动" not in no_change_note:
+                no_change_note = f"{answer_md}\n\n---\n> **沙箱执行说明**：本轮未对仓库产生任何代码修改（`changed_files = 0`），因此未触发 7 门禁与 GitHub 发版。"
             self.store.update_ticket(
                 ticket_id,
                 status="answered",
-                answer_markdown=answer_md,
+                answer_markdown=no_change_note,
                 root_cause=root_cause,
                 fix_summary=fix_summary,
                 worktree_path="",
@@ -356,7 +428,7 @@ class SupportAgentService:
             self.store.add_message(
                 ticket["session_id"],
                 "assistant",
-                answer_md,
+                no_change_note,
                 mode="bugfix",
                 meta={"ticket_id": ticket_id, "status": "answered", "changed_files": []},
             )

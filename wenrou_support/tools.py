@@ -10,7 +10,7 @@ from typing import Any
 
 from .security import OutputRedactor, SecurityViolation, WorkspaceJail, build_sanitized_env
 
-_MAX_READ_LINES = 250
+_MAX_READ_LINES = 400
 _MAX_FILE_BYTES = 512 * 1024
 _MAX_SEARCH_HITS = 40
 _SAFE_TEST_RE = re.compile(
@@ -152,7 +152,7 @@ class SandboxedToolkit:
         base = [
             '- list_files(scope="source"|"docs", subdir="", pattern="*", max_files=120): 列出温柔冒险工作区内受许可的相对文件路径。',
             '- search_code(scope="source"|"docs", query="关键词", subdir="", max_hits=25): 在温柔冒险源码或公开手册中安全检索关键词/正则。',
-            '- read_file(scope="source"|"docs", rel_path="相对路径", start_line=1, end_line=160): 按行号读取受许可的文本文件（单次最多 250 行）。',
+            '- read_file(scope="source"|"docs", rel_path="相对路径", start_line=1, end_line=220): 按行号读取受许可的文本文件（单次最多 400 行）。',
             '- git_log(limit=10): 查看温柔冒险最近 commit 摘要。',
         ]
         if self.allow_write:
@@ -213,9 +213,17 @@ class SandboxedToolkit:
         except Exception:
             pass
         top_dirs = sorted({f.split("/", 1)[0] for f in src_files if "/" in f})
+        dev_py_files = [f[len("dev_modules/") :] for f in src_files if f.startswith("dev_modules/") and f.endswith(".py")]
+        cp_files = [f[len("control_panel/") :] for f in src_files if f.startswith("control_panel/")]
         sections.append(
-            f"[温柔冒险源码概览 source] 当前版本={ver_str or 'unknown'} | 顶级目录={', '.join(top_dirs[:20])} | 可见文本文件数={len(src_files)}"
+            f"[温柔冒险源码概览 source] 当前版本={ver_str or 'unknown'} | 顶级目录={', '.join(top_dirs[:20])} | 可见文本文件数={len(src_files)}\n"
+            "架构提示：modules/*.pyc 为预编译字节码不可读，所有可排查与可修改的业务钩子与核心源码主要位于 dev_modules/、control_panel/、memsight_core/、ai_hub/、tests/，无需重复 list_files。\n"
+            + (f"dev_modules/*.py ({len(dev_py_files)}): {', '.join(dev_py_files[:90])}\n" if dev_py_files else "")
+            + (f"control_panel/* ({len(cp_files)}): {', '.join(cp_files[:40])}" if cp_files else "")
         )
+        glog = self._git_log(limit=8)
+        if glog.get("ok") and glog.get("commits"):
+            sections.append("[最近 8 条源码提交]\n" + "\n".join(glog["commits"]))
 
         # Match filenames first
         matched_names = [f for f in src_files if any(kw.lower() in f.lower() for kw in keywords)][:20]

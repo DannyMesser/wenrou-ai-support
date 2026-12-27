@@ -13,8 +13,8 @@
     "model": "gemini-4-neon-medium",
     "effort": "medium",
     "timeout_s": 120,
-    "max_steps_qa": 6,
-    "max_steps_fix": 14,
+    "max_steps_qa": 10,
+    "max_steps_fix": 22,
     "openai_base_url": "http://127.0.0.1:8080/v1",
     "openai_model": "qwen4-35b-a3b-ud-q4_k_xl",
     "openai_api_key": ""

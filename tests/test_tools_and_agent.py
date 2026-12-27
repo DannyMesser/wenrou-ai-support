@@ -924,6 +924,51 @@ class TestSupportAgentService(unittest.TestCase):
         ).stdout
         self.assertIn("v3.0.6", tags_out)
 
+    def test_batch_tool_calls_and_forced_final_synthesis_on_step_limit(self) -> None:
+        self.cfg_mgr.update({"ai": {"max_steps_qa": 2}})
+        recorded: list[str] = []
+        scripted = [
+            # Turn 1: batch tool_calls (executes 2 tools in a single LLM turn)
+            {
+                "action": "tool_calls",
+                "thought": "一次并行检索手册与源码",
+                "calls": [
+                    {"tool": "search_code", "args": {"scope": "docs", "query": "75T"}},
+                    {"tool": "read_file", "args": {"scope": "source", "rel_path": "dev_modules/calc.py", "start_line": 1, "end_line": 20}},
+                ],
+            },
+            # Turn 2 (= max_steps_qa): still issues tool_call without final!
+            {
+                "action": "tool_call",
+                "thought": "再查一次 git_log",
+                "tool": "git_log",
+                "args": {"limit": 5},
+            },
+            # Turn 3 (forced synthesis turn): synthesizes real answer from prior turns!
+            {
+                "action": "final",
+                "answer_markdown": "综合前两步已读源码与手册，已定位到 `dev_modules/calc.py` 与 75T 配置说明。",
+                "suggest_bugfix": True,
+                "bugfix_summary": "修复 calc.py",
+            },
+        ]
+        agent = SupportAgentService(
+            self.cfg_mgr,
+            self.store,
+            llm_client=HardenedLLMClient(cli_runner=_make_scripted_agy_runner(scripted, recorded)),
+        )
+        self.agents.append(agent)
+        sub = agent.submit_chat(session_id=None, message="75T 与 calc 模块问题排查", mode="qa")
+        tk = _wait_ticket_terminal(self.store, sub["ticket"]["id"], timeout_s=30.0)
+        self.assertEqual(tk["status"], "answered")
+        self.assertIn("dev_modules/calc.py", tk["answer_markdown"])
+        self.assertNotIn("已达到单次沙箱步数上限", tk["answer_markdown"])
+        # Verify 3 total tool_call events were recorded across just 2 turns
+        tc_events = [e for e in self.store.get_events(sub["ticket"]["id"]) if e["event_type"] == "tool_call"]
+        self.assertEqual(len(tc_events), 3)
+        self.assertEqual(len(recorded), 3)
+        self.assertIn("强制收尾指令", recorded[2])
+
 
 if __name__ == "__main__":
     unittest.main()
