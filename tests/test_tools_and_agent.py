@@ -969,6 +969,34 @@ class TestSupportAgentService(unittest.TestCase):
         self.assertEqual(len(recorded), 3)
         self.assertIn("强制收尾指令", recorded[2])
 
+    def test_orphan_ticket_auto_recovery_on_startup(self) -> None:
+        # Simulate a ticket left stuck in 'running' after a sudden server restart
+        sess = self.store.create_session(title="中断恢复测试")
+        self.store.add_message(sess["id"], "user", "75T DMA 怎么配置？", mode="qa")
+        orphan = self.store.create_ticket(sess["id"], "qa", "75T DMA 怎么配置？")
+        self.store.update_ticket(orphan["id"], status="running")
+
+        scripted = [
+            {
+                "action": "final",
+                "answer_markdown": "恢复续跑完成：温柔冒险默认使用 75T 只读 DMA。",
+                "suggest_bugfix": False,
+                "bugfix_summary": "",
+            }
+        ]
+        agent = SupportAgentService(
+            self.cfg_mgr,
+            self.store,
+            llm_client=HardenedLLMClient(cli_runner=_make_scripted_agy_runner(scripted, [])),
+            auto_recover=True,
+        )
+        self.agents.append(agent)
+        final_tk = _wait_ticket_terminal(self.store, orphan["id"], timeout_s=30.0)
+        self.assertEqual(final_tk["status"], "answered")
+        self.assertIn("恢复续跑完成", final_tk["answer_markdown"])
+        ev_types = [e["event_type"] for e in self.store.get_events(orphan["id"])]
+        self.assertIn("auto_recovered", ev_types)
+
 
 if __name__ == "__main__":
     unittest.main()

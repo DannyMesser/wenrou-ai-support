@@ -313,6 +313,7 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "config": self.server.cfg_mgr.admin_view(),
                     "stats": self.server.store.stats(),
+                    "active_jobs": self.server.agent.active_job_ids(),
                     "agy_cli_ready": bool(resolve_agy_executable()),
                     "lockdown": HardenedLLMClient.verify_lockdown_payload(),
                 }
@@ -375,6 +376,25 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 500)
             return
+
+        if path.startswith("/api/tickets/"):
+            if not self._require_user(qs):
+                return
+            rest = path[len("/api/tickets/") :].strip("/")
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[1] in ("cancel", "retry"):
+                tid, action = parts[0], parts[1]
+                try:
+                    if action == "cancel":
+                        tk = self.server.agent.cancel_ticket(tid)
+                    else:
+                        tk = self.server.agent.retry_ticket(tid)
+                    self._send_json({"ok": True, "ticket": _sanitize_ticket_for_role(tk, is_admin=self._is_admin(qs))})
+                except KeyError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 404)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
 
         # Admin-only mutating endpoints
         if path == "/api/admin/config":

@@ -63,6 +63,7 @@
     sending: false,
     sse: null,
     sseTicketId: null,
+    ssePollTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -400,6 +401,8 @@
         return `已回滚提交 ${String(p.reverted_commit || '').slice(0, 8)}`;
       case 'failed':
         return `执行异常：${p.error || '未知错误'}`;
+      case 'auto_recovered':
+        return p.message || '检测到服务曾重启，已自动续跑本工单...';
       case 'done':
         return p.summary || `处理完成（${statusInfo(p.status).label}）`;
       default:
@@ -805,19 +808,35 @@
       state.sse.close();
       state.sse = null;
     }
+    if (state.ssePollTimer) {
+      window.clearInterval(state.ssePollTimer);
+      state.ssePollTimer = null;
+    }
     state.sseTicketId = null;
   }
 
   function startTicketStream(ticketId) {
     stopTicketStream();
     state.sseTicketId = ticketId;
-    setLiveProgressVisible(true, `工单 ${ticketId} 已启动，等待沙箱执行反馈...`);
+    setLiveProgressVisible(true, `工单 ${ticketId} 正在隔离沙箱中执行，实时同步进度...`);
     $('liveProgressSteps').innerHTML = '';
+    const seenEventIds = new Set();
+    let finalized = false;
+
+    const recordStep = (ev) => {
+      if (!ev) return;
+      const eid = ev.id !== undefined ? String(ev.id) : '';
+      if (eid && seenEventIds.has(eid)) return;
+      if (eid) seenEventIds.add(eid);
+      appendLiveStep(ev);
+    };
 
     const es = new window.EventSource(buildSseUrl(ticketId));
     state.sse = es;
 
     const finalizeStream = async (ticket) => {
+      if (finalized) return;
+      finalized = true;
       stopTicketStream();
       state.sending = false;
       $('sendBtn').disabled = false;
@@ -841,10 +860,28 @@
       }
     };
 
+    const syncFromApi = async () => {
+      if (finalized || state.sseTicketId !== ticketId) return;
+      try {
+        const detail = await apiFetch(`/api/tickets/${encodeURIComponent(ticketId)}`);
+        if (Array.isArray(detail.events)) {
+          detail.events.forEach(recordStep);
+        }
+        if (detail.ticket && TERMINAL_STATUSES.has(detail.ticket.status)) {
+          await finalizeStream(detail.ticket);
+        }
+      } catch {
+        // Transient network hiccup; next 4s poll will retry cleanly
+      }
+    };
+
+    state.ssePollTimer = window.setInterval(syncFromApi, 4000);
+    syncFromApi();
+
     es.addEventListener('step', (evt) => {
       try {
         const ev = JSON.parse(evt.data);
-        appendLiveStep(ev);
+        recordStep(ev);
       } catch {
         // Ignore malformed frame
       }
@@ -863,19 +900,7 @@
 
     es.onerror = () => {
       if (state.sse !== es) return;
-      window.setTimeout(async () => {
-        if (state.sse !== es) return;
-        try {
-          const detail = await apiFetch(`/api/tickets/${encodeURIComponent(ticketId)}`);
-          if (detail.ticket && TERMINAL_STATUSES.has(detail.ticket.status)) {
-            await finalizeStream(detail.ticket);
-          }
-        } catch {
-          stopTicketStream();
-          state.sending = false;
-          $('sendBtn').disabled = false;
-        }
-      }, 1500);
+      syncFromApi();
     };
   }
 
@@ -904,12 +929,11 @@
       if (res.session && res.session.id) {
         state.sessionId = res.session.id;
       }
+      state.sending = false;
+      $('sendBtn').disabled = false;
       await loadSessions(false);
       if (res.ticket && res.ticket.id) {
         startTicketStream(res.ticket.id);
-      } else {
-        state.sending = false;
-        $('sendBtn').disabled = false;
       }
     } catch (err) {
       state.sending = false;

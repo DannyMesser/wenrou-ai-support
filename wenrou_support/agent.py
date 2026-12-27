@@ -105,6 +105,7 @@ class SupportAgentService:
         store: SupportStore,
         *,
         llm_client: HardenedLLMClient | None = None,
+        auto_recover: bool = True,
     ) -> None:
         self.cfg_mgr = cfg_mgr
         self.store = store
@@ -113,6 +114,150 @@ class SupportAgentService:
         max_workers = max(1, cfg_mgr.get().security.max_concurrent_jobs)
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="wra_job")
         self._publish_lock = threading.Lock()
+        self._active_lock = threading.RLock()
+        self._active_tickets: dict[str, float] = {}
+        self._active_sessions: dict[str, Any] = {}
+        self._cancelled: set[str] = set()
+        self._stop_watchdog = threading.Event()
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop,
+            name="wra_ticket_watchdog",
+            daemon=True,
+        )
+        self._watchdog_thread.start()
+        if auto_recover:
+            self._recover_orphaned_tickets()
+
+    def active_job_ids(self) -> list[str]:
+        with self._active_lock:
+            return sorted(self._active_tickets.keys())
+
+    def _recover_orphaned_tickets(self) -> None:
+        """Resume or cleanly fail tickets left mid-flight when a previous server process exited."""
+        cfg = self.cfg_mgr.get()
+        src_dir = cfg.workspaces.source_repo_dir
+        wt_mgr = WorktreeManager(src_dir, self.cfg_mgr.worktrees_dir) if (src_dir and Path(src_dir).is_dir()) else None
+
+        for status in ("queued", "running", "fix_ready_verifying", "publishing"):
+            for tk in self.store.list_tickets(status=status, limit=50):
+                tid = tk["id"]
+                if status == "publishing":
+                    self.store.update_ticket(
+                        tid,
+                        status="verified_pending_approval",
+                        error_text="上次发布过程中服务重启，已安全退回待发布状态，请核对后重试。",
+                    )
+                    self._emit(tid, "done", {"status": "verified_pending_approval", "summary": "上次发布被服务重启中断，已安全回退"})
+                    continue
+
+                if wt_mgr and tk.get("worktree_path"):
+                    try:
+                        wt_mgr.remove_worktree(tk["worktree_path"], tk.get("branch_name") or "")
+                    except Exception:
+                        pass
+
+                prior_resumes = sum(
+                    1 for ev in self.store.get_events(tid, limit=300) if ev.get("event_type") == "auto_recovered"
+                )
+                if prior_resumes >= 2:
+                    msg = "该工单在服务重启期间多次中断，已停止自动续跑；请点击「重试」重新发起。"
+                    self.store.update_ticket(tid, status="failed", worktree_path="", error_text=msg)
+                    self.store.add_message(
+                        tk["session_id"],
+                        "assistant",
+                        msg,
+                        mode=tk["mode"],
+                        meta={"ticket_id": tid, "status": "failed"},
+                    )
+                    self._emit(tid, "failed", {"error": msg})
+                    continue
+
+                self.store.update_ticket(tid, status="queued", worktree_path="", error_text="")
+                self._emit(
+                    tid,
+                    "auto_recovered",
+                    {"attempt": prior_resumes + 1, "message": f"检测到上次服务重启中断了本工单，已自动重新排队续跑（第 {prior_resumes + 1} 次）..."},
+                )
+                with self._active_lock:
+                    self._active_tickets[tid] = time.time()
+                self._pool.submit(self._run_ticket_safe, tid)
+
+    def _watchdog_loop(self) -> None:
+        """Periodically abort truly wedged tickets so no job can ever freeze indefinitely."""
+        while not self._stop_watchdog.wait(30.0):
+            try:
+                cfg = self.cfg_mgr.get()
+                stale_limit_s = max(float(cfg.ai.timeout_s) + 150.0, 450.0)
+                now = time.time()
+                for st in ("queued", "running", "fix_ready_verifying"):
+                    for tk in self.store.list_tickets(status=st, limit=30):
+                        tid = tk["id"]
+                        evs = self.store.get_events(tid, limit=300)
+                        last_ts = float(evs[-1]["created_at"]) if evs else float(tk.get("updated_at") or tk.get("created_at") or now)
+                        with self._active_lock:
+                            is_tracked = tid in self._active_tickets
+                            sess = self._active_sessions.get(tid)
+                        # Untracked zombie or exceeded per-step stale ceiling
+                        if (not is_tracked and (now - last_ts) > 45.0) or (now - last_ts) > stale_limit_s:
+                            reason = f"任务长时间无进展（>{int(now - last_ts)}s），看门狗已自动中止并释放沙箱，可点击重试。"
+                            with self._active_lock:
+                                self._cancelled.add(tid)
+                            if sess is not None and hasattr(sess, "abort"):
+                                try:
+                                    sess.abort()
+                                except Exception:
+                                    pass
+                            self.store.update_ticket(tid, status="failed", error_text=reason)
+                            self.store.add_message(
+                                tk["session_id"],
+                                "assistant",
+                                reason,
+                                mode=tk["mode"],
+                                meta={"ticket_id": tid, "status": "failed"},
+                            )
+                            self._emit(tid, "failed", {"error": reason})
+            except Exception:
+                pass
+
+    def cancel_ticket(self, ticket_id: str) -> dict[str, Any]:
+        tk = self.store.get_ticket(ticket_id)
+        if not tk:
+            raise KeyError(f"工单不存在: {ticket_id}")
+        with self._active_lock:
+            self._cancelled.add(ticket_id)
+            sess = self._active_sessions.get(ticket_id)
+        if sess is not None and hasattr(sess, "abort"):
+            try:
+                sess.abort()
+            except Exception:
+                pass
+        if tk["status"] in ("queued", "running", "fix_ready_verifying"):
+            msg = "工单已手动停止。"
+            self.store.update_ticket(ticket_id, status="failed", error_text=msg)
+            self._emit(ticket_id, "failed", {"error": msg})
+        return self.store.get_ticket(ticket_id) or tk
+
+    def retry_ticket(self, ticket_id: str) -> dict[str, Any]:
+        tk = self.store.get_ticket(ticket_id)
+        if not tk:
+            raise KeyError(f"工单不存在: {ticket_id}")
+        with self._active_lock:
+            if ticket_id in self._active_tickets:
+                raise RuntimeError("该工单仍在执行中，无需重复重试。")
+            self._cancelled.discard(ticket_id)
+            self._active_tickets[ticket_id] = time.time()
+        cfg = self.cfg_mgr.get()
+        if tk.get("worktree_path") and cfg.workspaces.source_repo_dir:
+            try:
+                WorktreeManager(cfg.workspaces.source_repo_dir, self.cfg_mgr.worktrees_dir).remove_worktree(
+                    tk["worktree_path"], tk.get("branch_name") or ""
+                )
+            except Exception:
+                pass
+        self.store.update_ticket(ticket_id, status="queued", worktree_path="", error_text="", changed_files=[], diff_text="")
+        self._emit(ticket_id, "queued", {"mode": tk["mode"], "message": "已手动重新排队执行工单..."})
+        self._pool.submit(self._run_ticket_safe, ticket_id)
+        return self.store.get_ticket(ticket_id) or tk
 
     def _emit(self, ticket_id: str, event_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         ev = self.store.append_event(ticket_id, event_type, payload or {})
@@ -146,13 +291,21 @@ class SupportAgentService:
             title=clean_msg.splitlines()[0][:64],
         )
         self._emit(ticket["id"], "queued", {"mode": eff_mode, "message": "工单已进入安全沙箱队列..."})
+        with self._active_lock:
+            self._active_tickets[ticket["id"]] = time.time()
         self._pool.submit(self._run_ticket_safe, ticket["id"])
         return {"session": sess, "ticket": ticket}
 
     def _run_ticket_safe(self, ticket_id: str) -> None:
+        with self._active_lock:
+            self._active_tickets[ticket_id] = time.time()
         try:
             self._run_ticket(ticket_id)
         except Exception as exc:
+            with self._active_lock:
+                was_cancelled = ticket_id in self._cancelled
+            if was_cancelled:
+                return
             cfg = self.cfg_mgr.get()
             roots = [p for p in (cfg.workspaces.source_repo_dir, cfg.workspaces.release_repo_dir) if p]
             redacted_err = OutputRedactor(roots, enabled=cfg.security.redact_paths).redact(str(exc))
@@ -167,6 +320,11 @@ class SupportAgentService:
                     mode=ticket["mode"],
                     meta={"ticket_id": ticket_id, "status": "failed"},
                 )
+        finally:
+            with self._active_lock:
+                self._active_tickets.pop(ticket_id, None)
+                self._active_sessions.pop(ticket_id, None)
+                self._cancelled.discard(ticket_id)
 
     def _build_conversation_history_text(self, session_id: str, limit: int = 24) -> str:
         msgs = self.store.get_messages(session_id, limit=limit)
@@ -247,8 +405,13 @@ class SupportAgentService:
         final_payload: dict[str, Any] | None = None
 
         with self.llm.open_session(cfg.ai) as llm_sess:
+            with self._active_lock:
+                self._active_sessions[ticket_id] = llm_sess
             is_persistent = bool(getattr(llm_sess, "is_persistent", False))
             for step in range(1, max_steps + 1):
+                with self._active_lock:
+                    if ticket_id in self._cancelled:
+                        return
                 self._emit(
                     ticket_id,
                     "llm_thinking",

@@ -616,7 +616,7 @@ class PersistentAgySession:
                 "--settings",
                 str(self._settings_path),
                 "--print-timeout",
-                f"{max(30, int(timeout_s))}s",
+                "0s",
             ]
         )
         popen_kwargs: dict[str, Any] = {
@@ -809,6 +809,12 @@ class PersistentAgySession:
                     error=str(exc),
                 )
 
+    def abort(self) -> None:
+        """Immediately terminate any in-flight subprocess without waiting for self._lock."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            _terminate_process_tree(proc)
+
     def close(self) -> None:
         proc = self._proc
         self._proc = None
@@ -857,6 +863,12 @@ class _FallbackLLMSession:
         if resp.conversation_id:
             self.conversation_id = resp.conversation_id
         return resp
+
+    def abort(self) -> None:
+        """Immediately terminate any in-flight subprocess without waiting for self._lock."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            _terminate_process_tree(proc)
 
     def close(self) -> None:
         pass
