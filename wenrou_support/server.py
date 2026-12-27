@@ -8,6 +8,7 @@ import json
 import mimetypes
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 from typing import Any
@@ -78,6 +79,12 @@ class SupportHTTPServer(ThreadingHTTPServer):
         self.web_dir = (web_dir or (PROJECT_ROOT / "web")).resolve()
         self.rate_limiter = SlidingWindowRateLimiter()
         super().__init__(server_address, SupportRequestHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc_val, _ = sys.exc_info()
+        if isinstance(exc_val, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class SupportRequestHandler(BaseHTTPRequestHandler):
