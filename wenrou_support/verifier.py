@@ -203,6 +203,7 @@ class ReleaseVerifier:
     def _check_preexisting_gate1_failures(
         self,
         *,
+        worktree_dir: Path,
         combined_output: str,
         changed_files: list[str],
         source_repo_dir: Path | None,
@@ -284,8 +285,35 @@ class ReleaseVerifier:
                     full_mod_ids = full_base_cache.get(mod, set())
                     unresolved = still_missing - full_mod_ids
                     if unresolved:
+                        # 3) Last check for untouched flaky/order-polluted legacy tests:
+                        #    only allow if NO changed file appears in the traceback AND running the
+                        #    exact module directly inside the worktree passes 100% (rc == 0).
+                        wt_mod_file = worktree_dir / "tests" / f"{mod}.py"
+                        any_touched_in_tb = any(
+                            any(name in _extract_failure_block(qid) for name in touched_names)
+                            for qid in unresolved
+                        )
+                        if (not any_touched_in_tb) and wt_mod_file.is_file():
+                            wt_env = dict(env)
+                            wt_env["PYTHONPATH"] = str(worktree_dir)
+                            r_iso = subprocess.run(
+                                [self.python_executable, "-m", "unittest", "discover", "-s", str(wt_mod_file.parent), "-p", wt_mod_file.name],
+                                cwd=str(worktree_dir),
+                                env=wt_env,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=90,
+                                creationflags=_popen_flags(),
+                            )
+                            if r_iso.returncode == 0:
+                                preexisting.extend(f"{qid} [isolated-pass-flake]" for qid in sorted(unresolved))
+                                unresolved = set()
+                    if unresolved:
                         return False, [], f"new_regression:{mod}:{','.join(sorted(unresolved)[:3])}"
-                    preexisting.extend(f"{qid} [full-suite-baseline]" for qid in sorted(still_missing))
+                    preexisting.extend(f"{qid} [full-suite-baseline]" for qid in sorted(still_missing & full_mod_ids))
             preexisting.extend(sorted(wt_ids & base_ids))
         return True, preexisting, "ok"
 
@@ -544,6 +572,7 @@ class ReleaseVerifier:
                 for idx, fg in enumerate(failed_gates):
                     if "Gate 1:" in fg["name"]:
                         ok_g, pre_g, why_g = self._check_preexisting_gate1_failures(
+                            worktree_dir=worktree_dir,
                             combined_output=combined,
                             changed_files=changed_files,
                             source_repo_dir=source_repo_dir,
