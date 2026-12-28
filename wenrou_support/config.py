@@ -113,6 +113,10 @@ class PublishingConfig:
     build_installer: bool = True
     upload_github_release: bool = True
     verify_timeout_s: int = 600
+    notify_dsh_sessions_on_publish: bool = False
+    dsh_sync_auto_detect: bool = True
+    dsh_sync_session_ids: list[str] = field(default_factory=list)
+    dsh_sync_cwd_keywords: list[str] = field(default_factory=lambda: ["温柔冒险2.0", "温柔冒险监视助手"])
 
 
 @dataclass
@@ -161,6 +165,16 @@ class AppConfig:
             allow_user_bugfix=bool(sec_raw.get("allow_user_bugfix", True)),
             redact_paths=bool(sec_raw.get("redact_paths", True)),
         )
+        def _parse_str_list(raw_val: Any, default_val: list[str]) -> list[str]:
+            if raw_val is None:
+                return list(default_val)
+            if isinstance(raw_val, str):
+                parts = [p.strip() for p in raw_val.replace("\n", ",").split(",")]
+                return [p for p in parts if p]
+            if isinstance(raw_val, list):
+                return [str(p).strip() for p in raw_val if str(p).strip()]
+            return list(default_val)
+
         pub = PublishingConfig(
             auto_publish_after_verify=bool(pub_raw.get("auto_publish_after_verify", False)),
             ai_review_before_auto_publish=bool(pub_raw.get("ai_review_before_auto_publish", True)),
@@ -175,6 +189,13 @@ class AppConfig:
             build_installer=bool(pub_raw.get("build_installer", True)),
             upload_github_release=bool(pub_raw.get("upload_github_release", True)),
             verify_timeout_s=max(60, min(1800, int(pub_raw.get("verify_timeout_s", 600) or 600))),
+            notify_dsh_sessions_on_publish=bool(pub_raw.get("notify_dsh_sessions_on_publish", False)),
+            dsh_sync_auto_detect=bool(pub_raw.get("dsh_sync_auto_detect", True)),
+            dsh_sync_session_ids=_parse_str_list(pub_raw.get("dsh_sync_session_ids"), []),
+            dsh_sync_cwd_keywords=_parse_str_list(
+                pub_raw.get("dsh_sync_cwd_keywords"),
+                ["温柔冒险2.0", "温柔冒险监视助手"],
+            ),
         )
         return cls(
             app_name=str(src.get("app_name") or "温柔冒险 AI 助手与自动修 Bug 工作台").strip(),

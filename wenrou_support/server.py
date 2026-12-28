@@ -17,7 +17,9 @@ import urllib.parse
 from .agent import SupportAgentService
 from .config import ConfigManager, PROJECT_ROOT
 from .llm_backend import HardenedLLMClient, resolve_agy_executable
+from .session_sync import DSHSessionSyncBridge, get_tunnel_status
 from .store import SupportStore
+import subprocess
 
 _TERMINAL_TICKET_STATUSES = frozenset(
     {"answered", "verify_failed", "verified_pending_approval", "published", "rejected", "rolled_back", "failed"}
@@ -236,6 +238,46 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
         finally:
             self.server.agent.broker.unsubscribe(ticket_id, q)
 
+    @staticmethod
+    def _read_repo_versions(cfg: Any) -> tuple[str, str, str]:
+        src_ver = ""
+        src_head = ""
+        rel_ver = ""
+        src_raw = (cfg.workspaces.source_repo_dir or "").strip()
+        if src_raw and Path(src_raw).is_dir():
+            sdir = Path(src_raw)
+            vf = sdir / "VERSION.txt"
+            if vf.is_file():
+                try:
+                    src_ver = vf.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+            try:
+                r = subprocess.run(
+                    ["git", "log", "-n1", "--pretty=format:%h %s"],
+                    cwd=str(sdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0,
+                )
+                if r.returncode == 0:
+                    src_head = (r.stdout or "").strip()[:140]
+            except Exception:
+                pass
+        rel_raw = (cfg.workspaces.release_repo_dir or "").strip()
+        if rel_raw and Path(rel_raw).is_dir():
+            lf = Path(rel_raw) / "latest.json"
+            if lf.is_file():
+                try:
+                    lj = json.loads(lf.read_text(encoding="utf-8"))
+                    rel_ver = str(lj.get("version") or "").strip()
+                except Exception:
+                    pass
+        return src_ver, src_head, rel_ver
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -312,6 +354,7 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/admin/config":
             if not self._require_admin(qs):
                 return
+            cfg = self.server.cfg_mgr.get()
             self._send_json(
                 {
                     "ok": True,
@@ -320,6 +363,50 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
                     "active_jobs": self.server.agent.active_job_ids(),
                     "agy_cli_ready": bool(resolve_agy_executable()),
                     "lockdown": HardenedLLMClient.verify_lockdown_payload(),
+                    "tunnel": get_tunnel_status(
+                        self.server.cfg_mgr.data_root,
+                        port=cfg.port,
+                        access_code=cfg.security.user_access_code,
+                    ),
+                }
+            )
+            return
+
+        if path == "/api/admin/tunnel":
+            if not self._require_admin(qs):
+                return
+            cfg = self.server.cfg_mgr.get()
+            self._send_json(
+                {
+                    "ok": True,
+                    **get_tunnel_status(
+                        self.server.cfg_mgr.data_root,
+                        port=cfg.port,
+                        access_code=cfg.security.user_access_code,
+                    ),
+                }
+            )
+            return
+
+        if path == "/api/admin/dsh-sessions":
+            if not self._require_admin(qs):
+                return
+            cfg = self.server.cfg_mgr.get()
+            bridge = DSHSessionSyncBridge(self.server.cfg_mgr.data_root)
+            listed = bridge.list_active_sessions(
+                cwd_keywords=list(cfg.publishing.dsh_sync_cwd_keywords or []),
+                only_matched=False,
+                limit=30,
+            )
+            src_ver, src_head, rel_ver = self._read_repo_versions(cfg)
+            self._send_json(
+                {
+                    "ok": True,
+                    "bridge_health": listed.get("health") or bridge.bridge_health(),
+                    "sessions": listed.get("sessions") or [],
+                    "matched_count": int(listed.get("matched_count") or 0),
+                    "history": bridge.get_sync_history(limit=15),
+                    "repo_state": {"source_version": src_ver, "source_head": src_head, "release_version": rel_ver},
                 }
             )
             return
@@ -417,6 +504,40 @@ class SupportRequestHandler(BaseHTTPRequestHandler):
             cfg = self.server.cfg_mgr.get()
             res = self.server.agent.llm.ping(cfg.ai, timeout_s=min(60, cfg.ai.timeout_s))
             self._send_json({"ok": bool(res.get("ok")), **res}, 200 if res.get("ok") else 502)
+            return
+
+        if path == "/api/admin/dsh-sync/notify":
+            if not self._require_admin(qs):
+                return
+            cfg = self.server.cfg_mgr.get()
+            bridge = DSHSessionSyncBridge(self.server.cfg_mgr.data_root)
+            req_sids = body.get("session_ids") if isinstance(body.get("session_ids"), list) else []
+            targets, resolve_mode = bridge.resolve_target_session_ids(
+                explicit_ids=[str(s).strip() for s in req_sids if str(s).strip()] or list(cfg.publishing.dsh_sync_session_ids or []),
+                auto_detect=bool(body.get("auto_detect", cfg.publishing.dsh_sync_auto_detect)),
+                cwd_keywords=list(cfg.publishing.dsh_sync_cwd_keywords or []),
+                max_auto=int(body.get("max_auto") or 1),
+            )
+            if not targets:
+                self._send_json({"ok": False, "error": f"未找到可投递的本地 DSH 会话（{resolve_mode}）"}, 404)
+                return
+            src_ver, src_head, rel_ver = self._read_repo_versions(cfg)
+            custom_note = str(body.get("message") or "").strip()
+            lines = [
+                f"【wenrou-ai-support 网页端手动状态同步 · 当前源码 v{src_ver or '?'} / 公开版 v{rel_ver or '?'}】",
+                f"- **私有源码仓最新提交**：`{src_head or '-'}`",
+                "- **说明**：为避免本地开发会话与网页 AI 助手重复修复或版本号冲突，请后续修改/发版前先核对 `git log` 与 `VERSION.txt`。",
+            ]
+            if custom_note:
+                lines.append(f"- **管理员附注**：{custom_note[:600]}")
+            res = bridge.send_sync_notice(
+                targets,
+                "\n".join(lines),
+                mode="queue",
+                reason="manual_web_sync",
+                meta={"source_version": src_ver, "release_version": rel_ver, "resolve_mode": resolve_mode},
+            )
+            self._send_json({"ok": bool(res.get("ok")), "sync_result": res}, 200 if res.get("ok") else 502)
             return
 
         if path.startswith("/api/admin/tickets/"):

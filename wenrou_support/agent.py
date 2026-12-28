@@ -875,7 +875,7 @@ class SupportAgentService:
             cfg = self.cfg_mgr.get()
             if not dry_run:
                 self.store.update_ticket(ticket_id, status="publishing")
-            publisher = DualTrackPublisher(cfg)
+            publisher = DualTrackPublisher(cfg, data_dir=self.cfg_mgr.data_root)
             try:
                 res = publisher.publish_ticket(
                     ticket_id=ticket_id,

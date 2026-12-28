@@ -40,6 +40,10 @@
     "release_asset_prefix": "WenRouMaoXian",
     "build_installer": true,
     "upload_github_release": true,
-    "verify_timeout_s": 600
+    "verify_timeout_s": 600,
+    "notify_dsh_sessions_on_publish": false,
+    "dsh_sync_auto_detect": true,
+    "dsh_sync_session_ids": [],
+    "dsh_sync_cwd_keywords": ["温柔冒险2.0", "温柔冒险监视助手"]
   }
 }

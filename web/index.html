@@ -149,7 +149,7 @@
                 <label class="check-label"><input type="checkbox" id="optPublishPublic" checked> 同步发布公开 Release</label>
               </div>
               <div class="action-buttons">
-                <button type="button" id="reverifyTicketBtn" class="btn btn-outline btn-sm">重新跑 7 门禁</button>
+                <button type="button" id="reverifyTicketBtn" class="btn btn-outline btn-sm">重新核验（按策略自动发版）</button>
                 <button type="button" id="approvePublishBtn" class="btn btn-primary btn-sm">批准并双轨发布</button>
                 <button type="button" id="rejectTicketBtn" class="btn btn-danger-outline btn-sm">驳回并清理</button>
                 <button type="button" id="rollbackTicketBtn" class="btn btn-outline btn-sm">回滚版本</button>
@@ -194,6 +194,50 @@
                 <input type="checkbox" id="autoPublishToggle">
                 <span class="slider"></span>
               </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="control-row">
+              <div>
+                <div class="section-label">跨会话防撞协同 · DSH SESSION BRIDGE</div>
+                <h3>发版后自动通知本机温柔冒险开发会话</h3>
+                <p class="muted" id="dshSyncDesc">开启后，每次双轨发版完成都会通过本机回环桥自动向最新活跃的温柔冒险本地会话播报版本号与改动，避免双会话重复修复或版本号撞车。</p>
+              </div>
+              <label class="switch" aria-label="发版后自动通知本地会话开关">
+                <input type="checkbox" id="dshSyncNotifyToggle">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="form-grid" style="margin-top:12px;">
+              <label class="field field-check">
+                <input type="checkbox" id="cfgDshAutoDetect" checked>
+                <span>自动追踪最新活跃的温柔冒险本地会话（会话轮换也能自动跟上）</span>
+              </label>
+              <label class="field field-wide">
+                <span>指定本地会话 ID（可选，逗号分隔；留空时按上方开关自动匹配）</span>
+                <input type="text" id="cfgDshSessionIds" placeholder="例如 session-84badee8-..." autocomplete="off">
+              </label>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+              <button type="button" id="refreshDshSessionsBtn" class="btn btn-outline btn-sm">刷新本地活跃会话</button>
+              <button type="button" id="manualDshSyncBtn" class="btn btn-primary btn-sm">立即向本地会话播报当前版本</button>
+            </div>
+            <div id="dshSessionsBox" class="workspace-status" style="margin-top:12px;">
+              <div class="muted">点击「刷新本地活跃会话」查看本机 DSH 会话桥状态与历史同步记录。</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="form-section-head">
+              <div>
+                <div class="section-label">公网穿透与本机入口状态</div>
+                <h3>常驻守护与直达链接</h3>
+              </div>
+              <button type="button" id="copyMagicLinkBtn" class="btn btn-outline btn-sm">复制免输码公网链接</button>
+            </div>
+            <div id="tunnelStatusBox" class="workspace-status" style="margin-top:10px;">
+              <div class="muted">正在检测独立守护进程与公网隧道状态...</div>
             </div>
           </div>
 

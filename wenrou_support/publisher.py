@@ -15,8 +15,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .config import AppConfig
+from .config import AppConfig, PROJECT_ROOT
 from .security import OutputRedactor, WorkspaceJail
+from .session_sync import DSHSessionSyncBridge
 
 _VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
@@ -254,8 +255,9 @@ def _github_upload_asset(upload_url_template: str, asset_name: str, file_path: P
 class DualTrackPublisher:
     """Safely merges verified fixes to private source repo and publishes public installer releases."""
 
-    def __init__(self, cfg: AppConfig) -> None:
+    def __init__(self, cfg: AppConfig, *, data_dir: Path | str | None = None) -> None:
         self.cfg = cfg
+        self.data_dir = Path(data_dir).resolve() if data_dir else (PROJECT_ROOT / "data").resolve()
 
     def _collect_worktree_patch(self, worktree_dir: Path, changed_files: list[str]) -> tuple[str, list[str]]:
         """Generate unified git diff including newly created files inside worktree."""
@@ -526,6 +528,23 @@ class DualTrackPublisher:
                 rp = _run(["git", "push", pub.release_remote, f"HEAD:{pub.release_branch}"], cwd=rel_dir, timeout_s=120)
                 if rp.returncode != 0:
                     result["release_warning"] = f"公开文档仓推送失败：{redactor.redact((rp.stderr or rp.stdout)[:300])}"
+
+        if pub.notify_dsh_sessions_on_publish and not dry_run:
+            try:
+                emit("publish_step", {"stage": "session_sync", "message": "正在原生向本机活跃温柔冒险 DSH 会话播报版本同步通知..."})
+                sync_res = DSHSessionSyncBridge(self.data_dir).broadcast_publish_result(
+                    self.cfg,
+                    result,
+                    title=title,
+                    root_cause=root_cause,
+                    fix_summary=fix_summary,
+                    changed_files=safe_files,
+                    reason="auto_publish",
+                )
+                result["session_sync"] = sync_res
+                emit("session_sync_done", sync_res)
+            except Exception as exc:
+                result["session_sync"] = {"ok": False, "error": str(exc)[:240]}
 
         emit("publish_done", result)
         return result

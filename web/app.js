@@ -1310,8 +1310,22 @@
 
     $('autoPublishToggle').checked = Boolean(pub.auto_publish_after_verify);
     $('autoPublishDesc').textContent = pub.auto_publish_after_verify
-      ? '已开启全自动发布：全部 7 项门禁与安全红线通过后，将自动提交源码并发布公开 Release。'
+      ? '已开启全自动发布：全部 7 项门禁与安全红线通过后，将自动独立复审、提交源码并发布公开 Release。'
       : '关闭时（推荐）：全部门禁与安全红线通过后，仍需管理员在工单详情页一键确认发布。';
+
+    const syncToggle = $('dshSyncNotifyToggle');
+    if (syncToggle) {
+      syncToggle.checked = Boolean(pub.notify_dsh_sessions_on_publish);
+    }
+    const autoDet = $('cfgDshAutoDetect');
+    if (autoDet) {
+      autoDet.checked = pub.dsh_sync_auto_detect !== false;
+    }
+    const sidsInput = $('cfgDshSessionIds');
+    if (sidsInput) {
+      const arr = Array.isArray(pub.dsh_sync_session_ids) ? pub.dsh_sync_session_ids : [];
+      sidsInput.value = arr.join(', ');
+    }
 
     ensureSelectOption($('cfgAiBackend'), ai.backend || 'agy_cli');
     ensureSelectOption($('cfgAiModel'), ai.model || 'gemini-4-neon-medium');
@@ -1369,12 +1383,126 @@
     `;
   }
 
+  function renderTunnelStatus(tunnel) {
+    const box = $('tunnelStatusBox');
+    if (!box) return;
+    const t = tunnel || {};
+    state.tunnelInfo = t;
+    const supLabel = t.supervisor_alive
+      ? `独立守护运行中 (PID ${t.supervisor_pid})`
+      : '未检测到独立守护（请运行 启动公网穿透.bat）';
+    const pubMagic = t.magic_link || t.public_url || '未检测到活跃公网链接';
+    const locMagic = t.local_magic_link || t.local_url || 'http://127.0.0.1:18960/';
+    box.innerHTML = `
+      <div class="kv-grid">
+        <div class="kv-item">
+          <div class="kv-label">独立守护状态</div>
+          <div class="kv-val">${escapeHtml(supLabel)}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-label">本机零延迟入口</div>
+          <div class="kv-val mono"><a href="${escapeHtml(locMagic)}" target="_blank" rel="noopener">${escapeHtml(locMagic)}</a></div>
+        </div>
+        <div class="kv-item" style="grid-column:1 / -1;">
+          <div class="kv-label">发给用户的免输码公网链接</div>
+          <div class="kv-val mono">${t.magic_link ? `<a href="${escapeHtml(pubMagic)}" target="_blank" rel="noopener">${escapeHtml(pubMagic)}</a>` : escapeHtml(pubMagic)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDshSessions(data) {
+    const box = $('dshSessionsBox');
+    if (!box) return;
+    const h = data.bridge_health || {};
+    const repo = data.repo_state || {};
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    const history = Array.isArray(data.history) ? data.history : [];
+    const wenrouList = sessions.filter((s) => s.matched_wenrou).slice(0, 6);
+
+    const sessRows = wenrouList.length
+      ? wenrouList
+          .map((s) => {
+            const liveBadge = s.has_live_agent ? '活跃' : '待机';
+            return `<div class="timeline-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span><code class="mono">${escapeHtml(s.id)}</code> · ${escapeHtml(s.cwd_short || '-')} · ${escapeHtml(s.model || 'idle')} (${liveBadge})</span>
+              <button type="button" class="btn btn-outline btn-sm" data-pick-dsh-sid="${escapeHtml(s.id)}">指定此会话</button>
+            </div>`;
+          })
+          .join('')
+      : '<div class="muted">当前未匹配到活跃的温柔冒险本地会话。</div>';
+
+    const histRows = history.slice(0, 5)
+      .map((ev) => {
+        const sentCnt = Array.isArray(ev.sent) ? ev.sent.length : 0;
+        const failCnt = Array.isArray(ev.failed) ? ev.failed.length : 0;
+        const tag = ev.ok ? `成功(${sentCnt})` : `异常(成${sentCnt}/败${failCnt})`;
+        return `<div class="timeline-item"><span class="mono-meta">${escapeHtml(ev.timestamp || '')} · ${escapeHtml(ev.reason || '')} · ${escapeHtml(tag)}</span><span>${escapeHtml((ev.preview || '').slice(0, 120))}</span></div>`;
+      })
+      .join('');
+
+    box.innerHTML = `
+      <div class="kv-grid" style="margin-bottom:10px;">
+        <div class="kv-item">
+          <div class="kv-label">本机 DSH 会话桥</div>
+          <div class="kv-val">${h.available ? `在线 · ${Number(h.active_session_count || 0)} 活跃会话（匹配温柔冒险 ${Number(data.matched_count || 0)}）` : `未连通（${escapeHtml(h.error || '离线')}）`}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-label">当前版本状态</div>
+          <div class="kv-val mono">源码 v${escapeHtml(repo.source_version || '?')} · 公开 v${escapeHtml(repo.release_version || '?')}</div>
+        </div>
+        <div class="kv-item" style="grid-column:1 / -1;">
+          <div class="kv-label">私有源码最新提交</div>
+          <div class="kv-val mono">${escapeHtml(repo.source_head || '-')}</div>
+        </div>
+      </div>
+      <div class="section-label" style="margin-top:8px;">最新活跃的温柔冒险本地会话</div>
+      <div class="audit-timeline">${sessRows}</div>
+      ${histRows ? `<div class="section-label" style="margin-top:10px;">最近跨会话播报记录</div><div class="audit-timeline">${histRows}</div>` : ''}
+    `;
+  }
+
+  async function loadDshSessions() {
+    if (state.role !== 'admin') return;
+    try {
+      const data = await apiFetch('/api/admin/dsh-sessions');
+      renderDshSessions(data);
+    } catch (err) {
+      const box = $('dshSessionsBox');
+      if (box) box.innerHTML = `<div class="muted">加载 DSH 会话状态失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function handleManualDshSync() {
+    const btn = $('manualDshSyncBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const rawIds = ($('cfgDshSessionIds')?.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const res = await apiFetch('/api/admin/dsh-sync/notify', {
+        method: 'POST',
+        body: {
+          session_ids: rawIds,
+          auto_detect: Boolean($('cfgDshAutoDetect')?.checked ?? true),
+        },
+      });
+      const sent = res.sync_result?.sent || [];
+      showToast(`已向 ${sent.length} 个本地会话推送最新版本号同步通知`, 'success');
+      await loadDshSessions();
+    } catch (err) {
+      showToast(`跨会话播报失败：${err.message}`, 'error', 5000);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function loadAdminConfig() {
     if (state.role !== 'admin') return;
     try {
       const data = await apiFetch('/api/admin/config');
       populateAdminForm(data.config);
       renderWorkspaceStatus(data);
+      renderTunnelStatus(data.tunnel);
+      loadDshSessions();
     } catch (err) {
       showToast(`加载管理员配置失败：${err.message}`, 'error');
     }
@@ -1393,7 +1521,9 @@
       updateTicketAdminActions();
       const label = field === 'emergency_stop'
         ? (nextVal ? '已开启发布急停熔断' : '已解除发布急停')
-        : (nextVal ? '已开启 7 门禁全绿自动发布' : '已切换为管理员人工审批发布');
+        : field === 'notify_dsh_sessions_on_publish'
+          ? (nextVal ? '已开启发版后自动向本机开发会话播报同步' : '已关闭发版后自动跨会话播报')
+          : (nextVal ? '已开启 7 门禁全绿自动发布' : '已切换为管理员人工审批发布');
       showToast(label, field === 'emergency_stop' && nextVal ? 'warn' : 'success');
     } catch (err) {
       toggleEl.checked = !nextVal;
@@ -1430,6 +1560,9 @@
       publishing: {
         emergency_stop: Boolean($('emergencyStopToggle').checked),
         auto_publish_after_verify: Boolean($('autoPublishToggle').checked),
+        notify_dsh_sessions_on_publish: Boolean($('dshSyncNotifyToggle')?.checked),
+        dsh_sync_auto_detect: Boolean($('cfgDshAutoDetect')?.checked ?? true),
+        dsh_sync_session_ids: ($('cfgDshSessionIds')?.value || '').split(',').map((s) => s.trim()).filter(Boolean),
       },
     };
     try {
@@ -1595,6 +1728,41 @@
     $('autoPublishToggle').addEventListener('change', (evt) => {
       handleQuickToggle('auto_publish_after_verify', evt.currentTarget);
     });
+    if ($('dshSyncNotifyToggle')) {
+      $('dshSyncNotifyToggle').addEventListener('change', (evt) => {
+        handleQuickToggle('notify_dsh_sessions_on_publish', evt.currentTarget);
+      });
+    }
+    if ($('refreshDshSessionsBtn')) {
+      $('refreshDshSessionsBtn').addEventListener('click', loadDshSessions);
+    }
+    if ($('manualDshSyncBtn')) {
+      $('manualDshSyncBtn').addEventListener('click', handleManualDshSync);
+    }
+    if ($('dshSessionsBox')) {
+      $('dshSessionsBox').addEventListener('click', (evt) => {
+        const pick = evt.target.closest('[data-pick-dsh-sid]');
+        if (pick && $('cfgDshSessionIds')) {
+          $('cfgDshSessionIds').value = pick.getAttribute('data-pick-dsh-sid') || '';
+          showToast('已填入目标本地会话 ID，点「保存配置」或直接「立即播报」生效', 'info');
+        }
+      });
+    }
+    if ($('copyMagicLinkBtn')) {
+      $('copyMagicLinkBtn').addEventListener('click', async () => {
+        const link = state.tunnelInfo?.magic_link || state.tunnelInfo?.public_url || '';
+        if (!link) {
+          showToast('当前未检测到公网链接', 'warn');
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(link);
+          showToast('已复制免输码公网链接到剪贴板', 'success');
+        } catch {
+          window.prompt('请手动复制公网链接：', link);
+        }
+      });
+    }
     $('testLlmBtn').addEventListener('click', handleTestLlm);
     $('adminConfigForm').addEventListener('submit', handleAdminConfigSubmit);
   }
