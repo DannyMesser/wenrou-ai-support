@@ -997,6 +997,96 @@ class TestSupportAgentService(unittest.TestCase):
         ev_types = [e["event_type"] for e in self.store.get_events(orphan["id"])]
         self.assertIn("auto_recovered", ev_types)
 
+    def test_verify_failure_auto_repairs_and_passes(self) -> None:
+        """When 7-gate verification fails, agent feeds failure details back into the same session and self-heals."""
+        self.cfg_mgr.update({"publishing": {"auto_publish_after_verify": False}})
+        recorded: list[str] = []
+        scripted = [
+            # Initial pass: broken edit (multiplies instead of adding)
+            {
+                "action": "tool_call",
+                "thought": "先尝试改 calc.py",
+                "tool": "edit_file",
+                "args": {
+                    "rel_path": "dev_modules/calc.py",
+                    "old_text": "return a - b",
+                    "new_text": "return a * b",
+                },
+            },
+            {
+                "action": "final",
+                "answer_markdown": "初版修改完成。",
+                "root_cause": "减法符号错误",
+                "fix_summary": "初版改动",
+            },
+            # Auto-repair round 1: fix the regression using exact failure traceback
+            {
+                "action": "tool_call",
+                "thought": "根据核验失败日志修正为加法",
+                "tool": "edit_file",
+                "args": {
+                    "rel_path": "dev_modules/calc.py",
+                    "old_text": "return a * b",
+                    "new_text": "return a + b",
+                },
+            },
+            {
+                "action": "final",
+                "answer_markdown": "第 1 轮返工已修正加法逻辑并通过核验。",
+                "root_cause": "calc.py 运算符错误",
+                "fix_summary": "修正 add() 返回 a + b",
+            },
+        ]
+        agent = SupportAgentService(
+            self.cfg_mgr,
+            self.store,
+            llm_client=HardenedLLMClient(cli_runner=_make_scripted_agy_runner(scripted, recorded)),
+        )
+        self.agents.append(agent)
+        sub = agent.submit_chat(session_id=None, message="修复 calc.py 的加法 bug", mode="bugfix")
+        tk = _wait_ticket_terminal(self.store, sub["ticket"]["id"], timeout_s=45.0)
+        self.assertEqual(tk["status"], "verified_pending_approval")
+        self.assertEqual(tk["verify_result"].get("repair_rounds_used"), 1)
+        repair_evs = [e for e in self.store.get_events(sub["ticket"]["id"]) if e["event_type"] == "verify_repair"]
+        self.assertEqual(len(repair_evs), 1)
+        self.assertEqual(repair_evs[0]["payload"].get("round"), 1)
+        # Ensure the repair prompt fed into the LLM contained the failing test details
+        self.assertTrue(any("7 大门禁核验未通过" in p and "test_calc" in p for p in recorded))
+
+    def test_verify_failure_stops_after_max_two_repair_rounds(self) -> None:
+        """If verification still fails after 2 automatic repair rounds, ticket stops at verify_failed."""
+        self.cfg_mgr.update({"publishing": {"auto_publish_after_verify": False}})
+        scripted = [
+            {
+                "action": "tool_call",
+                "thought": "初版改动",
+                "tool": "edit_file",
+                "args": {
+                    "rel_path": "dev_modules/calc.py",
+                    "old_text": "return a - b",
+                    "new_text": "return a * b",
+                },
+            },
+            {"action": "final", "answer_markdown": "初版", "root_cause": "bug", "fix_summary": "初版"},
+            # Repair round 1 still broken
+            {"action": "final", "answer_markdown": "返工1", "root_cause": "bug", "fix_summary": "返工1"},
+            # Repair round 2 still broken
+            {"action": "final", "answer_markdown": "返工2", "root_cause": "bug", "fix_summary": "返工2"},
+        ]
+        agent = SupportAgentService(
+            self.cfg_mgr,
+            self.store,
+            llm_client=HardenedLLMClient(cli_runner=_make_scripted_agy_runner(scripted, [])),
+        )
+        self.agents.append(agent)
+        sub = agent.submit_chat(session_id=None, message="修 calc.py 但故意失败", mode="bugfix")
+        tk = _wait_ticket_terminal(self.store, sub["ticket"]["id"], timeout_s=45.0)
+        self.assertEqual(tk["status"], "verify_failed")
+        self.assertEqual(tk["verify_result"].get("repair_rounds_used"), 2)
+        repair_evs = [e for e in self.store.get_events(sub["ticket"]["id"]) if e["event_type"] == "verify_repair"]
+        self.assertEqual(len(repair_evs), 2)
+        self.assertEqual([e["payload"].get("round") for e in repair_evs], [1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

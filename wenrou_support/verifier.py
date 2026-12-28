@@ -77,6 +77,7 @@ class ReleaseVerifier:
     def __init__(self, python_executable: str, *, timeout_s: int = 420) -> None:
         self.python_executable = python_executable
         self.timeout_s = max(30, int(timeout_s))
+        self._last_gate1_failure_details: str = ""
 
     def _get_full_gate1_baseline(self, source_repo_dir: Path, base_env: dict[str, str]) -> dict[str, set[str]]:
         """Run full Gate 1 unittest discover on clean source_repo_dir once per HEAD commit SHA (catches order-dependent baseline failures)."""
@@ -210,6 +211,7 @@ class ReleaseVerifier:
         env: dict[str, str],
     ) -> tuple[bool, list[str], str]:
         """Verify whether Gate 1 failures already exist identically on clean source_repo_dir (zero new regressions)."""
+        self._last_gate1_failure_details = ""
         if source_repo_dir is None or not source_repo_dir.is_dir():
             return False, [], "no_source_repo_dir"
         # Slice only Gate 1 output before Gate 2 starts
@@ -225,6 +227,17 @@ class ReleaseVerifier:
         }
         touched_hit = [mod for mod in wt_failures if mod in touched_mods]
         if touched_hit:
+            blocks = []
+            for mod in sorted(touched_hit)[:3]:
+                for qid in sorted(wt_failures.get(mod, set()))[:3]:
+                    pos = g1_text.find(f"({qid})")
+                    if pos != -1:
+                        sep = g1_text.find("\n======================================================================", pos + 1)
+                        end_run = g1_text.find("\n----------------------------------------------------------------------\nRan ", pos + 1)
+                        cands = [x for x in (sep, end_run) if x != -1]
+                        end_pos = min(cands) if cands else min(len(g1_text), pos + 3000)
+                        blocks.append(g1_text[pos : min(end_pos, pos + 3000)].strip())
+            self._last_gate1_failure_details = "\n\n".join(blocks)[:6000]
             return False, [], f"touched_test_failed:{','.join(sorted(touched_hit))}"
 
         def _extract_failure_block(qid: str) -> str:
@@ -311,7 +324,18 @@ class ReleaseVerifier:
                             if r_iso.returncode == 0:
                                 preexisting.extend(f"{qid} [isolated-pass-flake]" for qid in sorted(unresolved))
                                 unresolved = set()
+                            else:
+                                iso_out = (r_iso.stdout or "").strip()
+                                if iso_out:
+                                    self._last_gate1_failure_details = (
+                                        f"[Isolated run of tests/{mod}.py failed (rc={r_iso.returncode})]\n"
+                                        + iso_out[-3500:]
+                                    )
                     if unresolved:
+                        blocks = [_extract_failure_block(qid).strip() for qid in sorted(unresolved)[:3]]
+                        blocks = [b for b in blocks if b]
+                        extra = f"\n\n{self._last_gate1_failure_details}" if self._last_gate1_failure_details else ""
+                        self._last_gate1_failure_details = ("\n\n".join(blocks) + extra).strip()[:6000]
                         return False, [], f"new_regression:{mod}:{','.join(sorted(unresolved)[:3])}"
                     preexisting.extend(f"{qid} [full-suite-baseline]" for qid in sorted(still_missing & full_mod_ids))
             preexisting.extend(sorted(wt_ids & base_ids))
@@ -327,6 +351,7 @@ class ReleaseVerifier:
         env: dict[str, str],
     ) -> tuple[bool, list[str]]:
         """Check whether an untouched Gate 2..5 subsystem failure already fails identically on clean HEAD."""
+        self._last_gate1_failure_details = ""
         if source_repo_dir is None or not source_repo_dir.is_dir():
             return False, []
         node_bin = shutil.which("node")
@@ -406,6 +431,7 @@ class ReleaseVerifier:
         emit("verify_step", {"stage": "security_audit", "message": "正在执行差异安全红线与只读 DMA 审计..."})
         audit = jail.audit_diff(diff_text, changed_files)
         if not audit.get("ok", False):
+            v_text = redact("\n".join(audit.get("violations", [])))
             return {
                 "ok": False,
                 "security_ok": False,
@@ -415,7 +441,8 @@ class ReleaseVerifier:
                 "total_gates": 0,
                 "returncode": -1,
                 "duration_s": round(time.perf_counter() - t0, 2),
-                "log_tail": redact("\n".join(audit.get("violations", []))),
+                "log_tail": v_text,
+                "failure_details": v_text[:6000],
                 "summary": "安全红线审计未通过：" + "; ".join(audit.get("violations", [])[:3]),
             }
 
@@ -469,6 +496,7 @@ class ReleaseVerifier:
         emit("verify_step", {"stage": "syntax_check", "message": f"正在检查 {len(changed_files)} 个变更文件语法..."})
         syn_ok, syn_errs = self._syntax_precheck(worktree_dir, changed_files, env)
         if not syn_ok:
+            syn_text = redact("\n".join(syn_errs))
             return {
                 "ok": False,
                 "security_ok": True,
@@ -478,7 +506,8 @@ class ReleaseVerifier:
                 "total_gates": 1,
                 "returncode": 1,
                 "duration_s": round(time.perf_counter() - t0, 2),
-                "log_tail": redact("\n".join(syn_errs)),
+                "log_tail": syn_text,
+                "failure_details": syn_text[:6000],
                 "summary": "语法预检未通过：" + syn_errs[0][:160],
             }
 
@@ -486,6 +515,7 @@ class ReleaseVerifier:
             emit("verify_step", {"stage": "touched_tests", "message": "正在优先验证本工单修改/新增的回归测试..."})
             touched_ok, touched_errs = self._run_touched_tests(worktree_dir, changed_files, env)
             if not touched_ok:
+                t_text = redact("\n".join(touched_errs))
                 return {
                     "ok": False,
                     "security_ok": True,
@@ -495,7 +525,8 @@ class ReleaseVerifier:
                     "total_gates": 1,
                     "returncode": 1,
                     "duration_s": round(time.perf_counter() - t0, 2),
-                    "log_tail": redact("\n".join(touched_errs)),
+                    "log_tail": t_text,
+                    "failure_details": t_text[:6000],
                     "summary": "本工单回归测试未通过，已拦截发布。",
                 }
 
@@ -612,6 +643,23 @@ class ReleaseVerifier:
             summary = f"全部 {passed_gates}/{total_gates} 项质量门禁与安全红线通过（耗时 {dt:.1f}s）"
         else:
             summary = f"门禁未全绿：{passed_gates}/{total_gates} 通过（rc={rc}，耗时 {dt:.1f}s）"
+        failure_details = ""
+        if not ok:
+            if self._last_gate1_failure_details:
+                failure_details = self._last_gate1_failure_details
+            else:
+                failed_sections: list[str] = []
+                for g in gates:
+                    if not g.get("passed"):
+                        gname = str(g.get("name") or "")
+                        marker = f"=== [{gname}] ==="
+                        s_i = combined.find(marker)
+                        if s_i != -1:
+                            nxt = combined.find("=== [Gate ", s_i + len(marker))
+                            sec = combined[s_i:nxt] if nxt != -1 else combined[s_i:]
+                            failed_sections.append(sec[-3000:].strip())
+                failure_details = ("\n\n".join(failed_sections) if failed_sections else combined[-4000:]).strip()
+
         emit("verify_done", {"ok": ok, "passed_gates": passed_gates, "total_gates": total_gates, "summary": summary})
         return {
             "ok": ok,
@@ -625,5 +673,6 @@ class ReleaseVerifier:
             "returncode": rc,
             "duration_s": dt,
             "log_tail": redact(combined[-24000:]),
+            "failure_details": redact(failure_details[:6000]),
             "summary": summary,
         }

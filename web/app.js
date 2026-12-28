@@ -381,6 +381,8 @@
         return `门禁阶段：${p.stage || ''}`;
       case 'verify_done':
         return p.summary || (p.ok ? '全部核验门禁通过' : '核验未通过');
+      case 'verify_repair':
+        return `核验未通过，自动启动第 ${p.round || 1}/${p.max_rounds || 2} 轮沙箱返工修复...`;
       case 'ai_review_start':
         return '7 大门禁已全绿，正在启动独立 AI 代码审核官复审 Diff...';
       case 'ai_review_done':

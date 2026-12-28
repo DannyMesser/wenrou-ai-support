@@ -17,6 +17,9 @@ from .store import SupportStore
 from .tools import SandboxedToolkit, WorktreeManager
 from .verifier import ReleaseVerifier
 
+_MAX_VERIFY_REPAIR_ROUNDS = 2
+_REPAIR_ROUND_MAX_STEPS = 18
+
 _QA_SYSTEM_PROMPT = """你是「温柔冒险（WenRou）」专属本地技术顾问与排障助手。
 安全与事实铁律：
 1. 你严禁调用任何原生终端/文件/网络工具；只能通过下方规定的 JSON 协议，在温柔冒险受控沙箱内调用只读检索工具，或直接给出最终答复。
@@ -406,262 +409,198 @@ class SupportAgentService:
         )
 
         transcript: list[str] = [initial_user_msg]
-        final_payload: dict[str, Any] | None = None
 
         with self.llm.open_session(cfg.ai) as llm_sess:
             with self._active_lock:
                 self._active_sessions[ticket_id] = llm_sess
-            is_persistent = bool(getattr(llm_sess, "is_persistent", False))
-            for step in range(1, max_steps + 1):
+            final_payload = self._run_react_loop(
+                ticket_id=ticket_id,
+                cfg=cfg,
+                mode=mode,
+                llm_sess=llm_sess,
+                sys_prompt=sys_prompt,
+                transcript=transcript,
+                toolkit=toolkit,
+                redactor=redactor,
+                max_steps=max_steps,
+            )
+            with self._active_lock:
+                if ticket_id in self._cancelled:
+                    return
+
+            answer_md = redactor.redact(str(final_payload.get("answer_markdown") or "").strip() or "已完成排查。")
+            root_cause = redactor.redact(str(final_payload.get("root_cause") or "").strip())
+            fix_summary = redactor.redact(str(final_payload.get("fix_summary") or "").strip())
+
+            if mode == "qa":
+                self.store.update_ticket(
+                    ticket_id,
+                    status="answered",
+                    answer_markdown=answer_md,
+                    root_cause=root_cause,
+                    fix_summary=fix_summary,
+                )
+                self.store.add_message(
+                    ticket["session_id"],
+                    "assistant",
+                    answer_md,
+                    mode="qa",
+                    meta={
+                        "ticket_id": ticket_id,
+                        "suggest_bugfix": bool(final_payload.get("suggest_bugfix", False)),
+                        "bugfix_summary": redactor.redact(str(final_payload.get("bugfix_summary") or "")),
+                    },
+                )
+                self._emit(ticket_id, "done", {"status": "answered", "answer_markdown": answer_md})
+                return
+
+            # Bug-fix mode post-processing: inspect diff -> verify 7 gates -> auto-repair up to 2 rounds -> AI review & publish
+            assert wt_dir is not None and wt_mgr is not None
+            verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
+            v_res: dict[str, Any] = {}
+            changed_files: list[str] = []
+            redacted_diff = ""
+
+            for repair_round in range(0, _MAX_VERIFY_REPAIR_ROUNDS + 1):
                 with self._active_lock:
                     if ticket_id in self._cancelled:
                         return
-                self._emit(
+
+                diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
+                redacted_diff = redactor.redact(diff_text)
+
+                if not changed_files:
+                    wt_mgr.remove_worktree(wt_dir, branch_name)
+                    no_change_note = answer_md
+                    if "未修改" not in no_change_note and "无代码改动" not in no_change_note:
+                        no_change_note = f"{answer_md}\n\n---\n> **沙箱执行说明**：本轮未对仓库产生任何代码修改（`changed_files = 0`），因此未触发 7 门禁与 GitHub 发版。"
+                    self.store.update_ticket(
+                        ticket_id,
+                        status="answered",
+                        answer_markdown=no_change_note,
+                        root_cause=root_cause,
+                        fix_summary=fix_summary,
+                        worktree_path="",
+                        changed_files=[],
+                        diff_text="",
+                    )
+                    self.store.add_message(
+                        ticket["session_id"],
+                        "assistant",
+                        no_change_note,
+                        mode="bugfix",
+                        meta={"ticket_id": ticket_id, "status": "answered", "changed_files": []},
+                    )
+                    self._emit(ticket_id, "done", {"status": "answered", "message": "未涉及代码改动，已输出排查结论。"})
+                    return
+
+                self.store.update_ticket(
                     ticket_id,
-                    "llm_thinking",
-                    {"step": step, "max_steps": max_steps, "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model},
+                    status="fix_ready_verifying",
+                    answer_markdown=answer_md,
+                    root_cause=root_cause,
+                    fix_summary=fix_summary,
+                    changed_files=changed_files,
+                    diff_text=redacted_diff,
                 )
-                if (is_persistent and getattr(llm_sess, "turn_count", 0) > 0) or (
-                    not is_persistent and getattr(llm_sess, "conversation_id", "") and cfg.ai.backend == "agy_cli"
-                ):
-                    prompt_for_turn = transcript[-1]
-                else:
-                    prompt_for_turn = "\n\n---\n\n".join(transcript)
-                    if len(prompt_for_turn) > 400000:
-                        prompt_for_turn = (
-                            transcript[0][:80000]
-                            + "\n...[EARLIER STEPS COMPACTED]...\n"
-                            + "\n\n---\n\n".join(transcript[-8:])[-300000:]
-                        )
-
-                resp = llm_sess.send_turn(sys_prompt, prompt_for_turn)
-                if not resp.ok and (getattr(llm_sess, "turn_count", 0) > 0 or getattr(llm_sess, "conversation_id", "")):
-                    llm_sess.close()
-                    if hasattr(llm_sess, "conversation_id"):
-                        llm_sess.conversation_id = ""
-                    full_prompt = "\n\n---\n\n".join(transcript)[-400000:]
-                    resp = llm_sess.send_turn(sys_prompt, full_prompt)
-                if not resp.ok:
-                    raise RuntimeError(resp.error or f"AI 引擎返回失败（model={resp.model}）")
-
-                parsed = resp.parsed or {}
-                action = str(parsed.get("action") or "").strip().lower()
-
-                if action in ("tool_call", "tool_calls"):
-                    raw_calls: list[dict[str, Any]] = []
-                    if action == "tool_calls" and isinstance(parsed.get("calls"), list):
-                        raw_calls = [c for c in parsed["calls"][:8] if isinstance(c, dict) and c.get("tool")]
-                    elif parsed.get("tool"):
-                        raw_calls = [{"tool": parsed.get("tool"), "args": parsed.get("args")}]
-
-                    if raw_calls:
-                        thought = redactor.redact(str(parsed.get("thought") or ""))
-                        batch_outputs: list[str] = []
-                        per_call_budget = max(24000, 120000 // len(raw_calls))
-                        for call_idx, call_spec in enumerate(raw_calls, 1):
-                            tname = str(call_spec.get("tool") or "").strip()
-                            targs = call_spec.get("args") if isinstance(call_spec.get("args"), dict) else {}
-                            self._emit(
-                                ticket_id,
-                                "tool_call",
-                                {
-                                    "step": step,
-                                    "batch_index": call_idx,
-                                    "batch_total": len(raw_calls),
-                                    "tool": tname,
-                                    "args": targs,
-                                    "thought": thought if call_idx == 1 else "",
-                                },
-                            )
-                            tool_res = toolkit.dispatch(tname, targs)
-                            self._emit(
-                                ticket_id,
-                                "tool_result",
-                                {
-                                    "step": step,
-                                    "tool": tname,
-                                    "ok": bool(tool_res.get("ok")),
-                                    "error": tool_res.get("error", ""),
-                                },
-                            )
-                            res_json = json.dumps(tool_res, ensure_ascii=False)
-                            if len(res_json) > per_call_budget:
-                                res_json = res_json[:per_call_budget] + "...[TRUNCATED]"
-                            step_tag = f"{step}" if len(raw_calls) == 1 else f"{step}.{call_idx}"
-                            batch_outputs.append(f"[第 {step_tag} 步工具结果 {tname}]:\n{res_json}")
-
-                        remaining = max_steps - step
-                        if remaining <= 0:
-                            budget_note = "[步数预算已用尽] 下一步将禁止再调用工具，准备总结。"
-                        elif remaining <= 2:
-                            budget_note = (
-                                f"[步数预算警告：已完成第 {step}/{max_steps} 步，仅剩 {remaining} 步！]"
-                                + (" 请立即完成最后必要的修改/验证并输出 `action: \"final\"`。" if mode == "bugfix" else " 请立即基于已获取的源码/手册证据输出完整 `action: \"final\"` 解答，不要再盲目搜索。")
-                            )
-                        else:
-                            budget_note = (
-                                f"[步数预算：已完成第 {step}/{max_steps} 步，剩余 {remaining} 步] "
-                                "请继续输出下一个严格 JSON 对象（可用 `tool_calls` 批量调用最多 8 个工具，或信息足够时直接输出 `final`）。"
-                            )
-                        transcript.append("\n\n".join(batch_outputs) + "\n\n" + budget_note)
-                        continue
-
-                # Accept final answer (or infer final if answer_markdown present)
-                if action == "final" or "answer_markdown" in parsed:
-                    final_payload = parsed
-                    break
-
-                # Fallback nudge if model omitted action field
-                if step == max_steps:
-                    final_payload = {"action": "final", "answer_markdown": redactor.redact(resp.raw_text)}
-                    break
-                transcript.append("格式提示：请严格输出包含 `action: \"tool_calls\"`、`action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
-
-            if final_payload is None:
-                # Force one final tool-free synthesis turn reusing the same 1M-ctx session!
+                verify_msg = (
+                    f"已完成 {len(changed_files)} 个文件修复，正在运行安全红线与 7 大质量门禁核验..."
+                    if repair_round == 0
+                    else f"第 {repair_round}/{_MAX_VERIFY_REPAIR_ROUNDS} 轮自动返工完成（{len(changed_files)} 个变更文件），正在重新运行安全红线与 7 大质量门禁核验..."
+                )
                 self._emit(
                     ticket_id,
-                    "llm_thinking",
+                    "verifying",
+                    {"changed_files": changed_files, "repair_round": repair_round, "message": verify_msg},
+                )
+
+                v_res = verifier.verify_worktree(
+                    wt_dir,
+                    jail,
+                    diff_text=diff_text,
+                    changed_files=changed_files,
+                    source_repo_dir=src_dir,
+                    redactor=redactor,
+                    on_event=lambda et, ep: self._emit(ticket_id, et, ep),
+                )
+                v_res["repair_rounds_used"] = repair_round
+                self.store.update_ticket(
+                    ticket_id,
+                    security_audit=v_res.get("security_audit", {}),
+                    verify_result=v_res,
+                )
+
+                if v_res.get("ok"):
+                    break
+
+                if repair_round >= _MAX_VERIFY_REPAIR_ROUNDS:
+                    self.store.update_ticket(ticket_id, status="verify_failed")
+                    retry_note = f"（已自动返工 {repair_round} 轮仍未通过）" if repair_round > 0 else ""
+                    msg = (
+                        f"{answer_md}\n\n---\n**核验状态**：未通过{retry_note}（{v_res.get('summary', '')}）。"
+                        "补丁仍保留在隔离沙箱内，绝未影响主分支，管理员可查看门禁日志进一步处理。"
+                    )
+                    self.store.add_message(
+                        ticket["session_id"],
+                        "assistant",
+                        msg,
+                        mode="bugfix",
+                        meta={
+                            "ticket_id": ticket_id,
+                            "status": "verify_failed",
+                            "changed_files": changed_files,
+                            "repair_rounds_used": repair_round,
+                        },
+                    )
+                    self._emit(
+                        ticket_id,
+                        "done",
+                        {"status": "verify_failed", "summary": v_res.get("summary", ""), "repair_rounds_used": repair_round},
+                    )
+                    return
+
+                # Auto-repair loop: feed exact failure traceback back into the same 1M-ctx worktree session
+                next_round = repair_round + 1
+                self.store.update_ticket(ticket_id, status="running")
+                self._emit(
+                    ticket_id,
+                    "verify_repair",
                     {
-                        "step": max_steps,
-                        "max_steps": max_steps,
-                        "model": cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model,
-                        "message": "已达探索步数上限，正在汇总前序已读取的源码证据并生成最终结论...",
+                        "round": next_round,
+                        "max_rounds": _MAX_VERIFY_REPAIR_ROUNDS,
+                        "summary": v_res.get("summary", ""),
+                        "baseline_diff_note": v_res.get("baseline_diff_note", ""),
+                        "message": (
+                            f"门禁核验未通过（{v_res.get('summary', '')}），"
+                            f"正在自动发起第 {next_round}/{_MAX_VERIFY_REPAIR_ROUNDS} 轮沙箱返工修复..."
+                        ),
                     },
                 )
-                synth_instruction = (
-                    "【强制收尾指令】单次工具探索步数已达上限，严禁再输出 tool_call / tool_calls！"
-                    "请严格基于前序已读取的源码与手册证据，立刻输出单个 `action: \"final\"` JSON 对象，清晰交代："
-                    "1) 已查明的根因或现象解释；2) 给用户的明确处理/排查步骤；3) 若属于代码缺陷且本轮尚未来得及修改，明确说明尚未改动的具体文件与建议缩小范围重试的方向。"
+                repair_prompt = self._build_verify_repair_prompt(
+                    v_res=v_res,
+                    changed_files=changed_files,
+                    repair_round=next_round,
+                    max_rounds=_MAX_VERIFY_REPAIR_ROUNDS,
                 )
-                transcript.append(synth_instruction)
-                try:
-                    use_delta = (is_persistent and getattr(llm_sess, "turn_count", 0) > 0) or (
-                        not is_persistent and getattr(llm_sess, "conversation_id", "") and cfg.ai.backend == "agy_cli"
-                    )
-                    synth_prompt = transcript[-1] if use_delta else "\n\n---\n\n".join(transcript)[-400000:]
-                    s_resp = llm_sess.send_turn(sys_prompt, synth_prompt)
-                    if not s_resp.ok and use_delta:
-                        llm_sess.close()
-                        if hasattr(llm_sess, "conversation_id"):
-                            llm_sess.conversation_id = ""
-                        s_resp = llm_sess.send_turn(sys_prompt, "\n\n---\n\n".join(transcript)[-400000:])
-                    if s_resp.ok and isinstance(s_resp.parsed, dict) and s_resp.parsed.get("answer_markdown"):
-                        final_payload = s_resp.parsed
-                    elif s_resp.ok and s_resp.raw_text:
-                        final_payload = {"action": "final", "answer_markdown": redactor.redact(s_resp.raw_text)}
-                except Exception:
-                    pass
-
-        if final_payload is None:
-            final_payload = {
-                "action": "final",
-                "answer_markdown": "已达到单次沙箱步数上限且自动收尾汇总失败，请查看时间线中的排查进度或缩小问题范围后重试。",
-            }
-
-        answer_md = redactor.redact(str(final_payload.get("answer_markdown") or "").strip() or "已完成排查。")
-        root_cause = redactor.redact(str(final_payload.get("root_cause") or "").strip())
-        fix_summary = redactor.redact(str(final_payload.get("fix_summary") or "").strip())
-
-        if mode == "qa":
-            self.store.update_ticket(
-                ticket_id,
-                status="answered",
-                answer_markdown=answer_md,
-                root_cause=root_cause,
-                fix_summary=fix_summary,
-            )
-            self.store.add_message(
-                ticket["session_id"],
-                "assistant",
-                answer_md,
-                mode="qa",
-                meta={
-                    "ticket_id": ticket_id,
-                    "suggest_bugfix": bool(final_payload.get("suggest_bugfix", False)),
-                    "bugfix_summary": redactor.redact(str(final_payload.get("bugfix_summary") or "")),
-                },
-            )
-            self._emit(ticket_id, "done", {"status": "answered", "answer_markdown": answer_md})
-            return
-
-        # Bug-fix mode post-processing: inspect diff -> verify 7 gates -> queue or auto-publish
-        assert wt_dir is not None and wt_mgr is not None
-        diff_text, changed_files = WorktreeManager.get_diff_and_files(wt_dir)
-        redacted_diff = redactor.redact(diff_text)
-
-        if not changed_files:
-            wt_mgr.remove_worktree(wt_dir, branch_name)
-            no_change_note = answer_md
-            if "未修改" not in no_change_note and "无代码改动" not in no_change_note:
-                no_change_note = f"{answer_md}\n\n---\n> **沙箱执行说明**：本轮未对仓库产生任何代码修改（`changed_files = 0`），因此未触发 7 门禁与 GitHub 发版。"
-            self.store.update_ticket(
-                ticket_id,
-                status="answered",
-                answer_markdown=no_change_note,
-                root_cause=root_cause,
-                fix_summary=fix_summary,
-                worktree_path="",
-                changed_files=[],
-                diff_text="",
-            )
-            self.store.add_message(
-                ticket["session_id"],
-                "assistant",
-                no_change_note,
-                mode="bugfix",
-                meta={"ticket_id": ticket_id, "status": "answered", "changed_files": []},
-            )
-            self._emit(ticket_id, "done", {"status": "answered", "message": "未涉及代码改动，已输出排查结论。"})
-            return
-
-        self.store.update_ticket(
-            ticket_id,
-            status="fix_ready_verifying",
-            answer_markdown=answer_md,
-            root_cause=root_cause,
-            fix_summary=fix_summary,
-            changed_files=changed_files,
-            diff_text=redacted_diff,
-        )
-        self._emit(
-            ticket_id,
-            "verifying",
-            {"changed_files": changed_files, "message": f"已完成 {len(changed_files)} 个文件修复，正在运行安全红线与 7 大质量门禁核验..."},
-        )
-
-        src_dir = Path(cfg.workspaces.source_repo_dir).resolve()
-        verifier = ReleaseVerifier(cfg.workspaces.resolved_python(), timeout_s=cfg.publishing.verify_timeout_s)
-        v_res = verifier.verify_worktree(
-            wt_dir,
-            jail,
-            diff_text=diff_text,
-            changed_files=changed_files,
-            source_repo_dir=src_dir,
-            redactor=redactor,
-            on_event=lambda et, ep: self._emit(ticket_id, et, ep),
-        )
-        self.store.update_ticket(
-            ticket_id,
-            security_audit=v_res.get("security_audit", {}),
-            verify_result=v_res,
-        )
-
-        if not v_res.get("ok"):
-            self.store.update_ticket(ticket_id, status="verify_failed")
-            msg = (
-                f"{answer_md}\n\n---\n**核验状态**：未通过（{v_res.get('summary', '')}）。"
-                "补丁仍保留在隔离沙箱内，绝未影响主分支，管理员可查看门禁日志进一步处理。"
-            )
-            self.store.add_message(
-                ticket["session_id"],
-                "assistant",
-                msg,
-                mode="bugfix",
-                meta={"ticket_id": ticket_id, "status": "verify_failed", "changed_files": changed_files},
-            )
-            self._emit(ticket_id, "done", {"status": "verify_failed", "summary": v_res.get("summary", "")})
-            return
+                transcript.append(repair_prompt)
+                repair_payload = self._run_react_loop(
+                    ticket_id=ticket_id,
+                    cfg=cfg,
+                    mode=mode,
+                    llm_sess=llm_sess,
+                    sys_prompt=sys_prompt,
+                    transcript=transcript,
+                    toolkit=toolkit,
+                    redactor=redactor,
+                    max_steps=min(max_steps, _REPAIR_ROUND_MAX_STEPS),
+                    repair_round=next_round,
+                )
+                if str(repair_payload.get("answer_markdown") or "").strip():
+                    answer_md = redactor.redact(str(repair_payload.get("answer_markdown")).strip())
+                if str(repair_payload.get("root_cause") or "").strip():
+                    root_cause = redactor.redact(str(repair_payload.get("root_cause")).strip())
+                if str(repair_payload.get("fix_summary") or "").strip():
+                    fix_summary = redactor.redact(str(repair_payload.get("fix_summary")).strip())
 
         self._handle_verified_ticket(
             ticket_id=ticket_id,
@@ -676,6 +615,218 @@ class SupportAgentService:
             allow_auto_publish=True,
             post_chat_message=True,
         )
+
+    def _build_verify_repair_prompt(
+        self,
+        *,
+        v_res: dict[str, Any],
+        changed_files: list[str],
+        repair_round: int,
+        max_rounds: int,
+    ) -> str:
+        """Build a concise, actionable repair prompt from 7-gate verification failure details."""
+        summary = str(v_res.get("summary") or "核验未通过")
+        diff_note = str(v_res.get("baseline_diff_note") or "").strip()
+        sec_audit = v_res.get("security_audit") or {}
+        violations = sec_audit.get("violations") if isinstance(sec_audit, dict) else []
+        failed_gates = [
+            f"- {g.get('name')} (rc={g.get('returncode')})"
+            for g in (v_res.get("gates") or [])
+            if isinstance(g, dict) and not g.get("passed")
+        ]
+        details = str(v_res.get("failure_details") or "").strip()
+        if not details:
+            details = str(v_res.get("log_tail") or "")[-4500:].strip()
+
+        parts = [
+            f"【第 {repair_round}/{max_rounds} 轮 7 大门禁核验未通过 — 请立即在当前沙箱 Worktree 自动返工修复】",
+            f"- 核验结论：{summary}",
+            f"- 当前已修改文件：{', '.join(changed_files)}",
+        ]
+        if diff_note:
+            parts.append(f"- 回归定位标记：`{diff_note}`")
+        if violations:
+            parts.append("- 安全红线违规：\n" + "\n".join(f"  * {v}" for v in violations[:8]))
+        if failed_gates:
+            parts.append("- 未通过门禁：\n" + "\n".join(failed_gates))
+        if details:
+            parts.append(f"- 精确失败日志 / Traceback：\n```text\n{details[:6000]}\n```")
+        parts.append(
+            "【返工要求】\n"
+            "1. 请先用 `read_file` / `search_code` 检查上述失败用例与你刚才修改的代码，定位真实回归原因。\n"
+            "2. 仅做最小必要修复，**严禁删除或削弱原有回归测试断言**，严禁触碰安全红线。\n"
+            "3. 修复后务必调用 `run_targeted_test` 实跑上述失败的测试文件（以及你新增/修改的测试文件），确认全部 PASS。\n"
+            "4. 确认通过后输出单个 `action: \"final\"` JSON，更新 `answer_markdown`、`root_cause` 与 `fix_summary`；系统会自动重跑完整 7 大门禁。"
+        )
+        return "\n".join(parts)
+
+    def _run_react_loop(
+        self,
+        *,
+        ticket_id: str,
+        cfg: AppConfig,
+        mode: str,
+        llm_sess: Any,
+        sys_prompt: str,
+        transcript: list[str],
+        toolkit: SandboxedToolkit,
+        redactor: OutputRedactor,
+        max_steps: int,
+        repair_round: int = 0,
+    ) -> dict[str, Any]:
+        """Run one bounded ReAct pass inside an open LLM session (initial or auto-repair round)."""
+        final_payload: dict[str, Any] | None = None
+        is_persistent = bool(getattr(llm_sess, "is_persistent", False))
+        model_name = cfg.ai.model if cfg.ai.backend == "agy_cli" else cfg.ai.openai_model
+
+        for step in range(1, max_steps + 1):
+            with self._active_lock:
+                if ticket_id in self._cancelled:
+                    return {"action": "final", "answer_markdown": "任务已取消。"}
+            think_payload: dict[str, Any] = {"step": step, "max_steps": max_steps, "model": model_name}
+            if repair_round > 0:
+                think_payload["repair_round"] = repair_round
+                think_payload["message"] = f"自动返工第 {repair_round} 轮 · 第 {step}/{max_steps} 步推理中..."
+            self._emit(ticket_id, "llm_thinking", think_payload)
+
+            if (is_persistent and getattr(llm_sess, "turn_count", 0) > 0) or (
+                not is_persistent and getattr(llm_sess, "conversation_id", "") and cfg.ai.backend == "agy_cli"
+            ):
+                prompt_for_turn = transcript[-1]
+            else:
+                prompt_for_turn = "\n\n---\n\n".join(transcript)
+                if len(prompt_for_turn) > 400000:
+                    prompt_for_turn = (
+                        transcript[0][:80000]
+                        + "\n...[EARLIER STEPS COMPACTED]...\n"
+                        + "\n\n---\n\n".join(transcript[-8:])[-300000:]
+                    )
+
+            resp = llm_sess.send_turn(sys_prompt, prompt_for_turn)
+            if not resp.ok and (getattr(llm_sess, "turn_count", 0) > 0 or getattr(llm_sess, "conversation_id", "")):
+                llm_sess.close()
+                if hasattr(llm_sess, "conversation_id"):
+                    llm_sess.conversation_id = ""
+                full_prompt = "\n\n---\n\n".join(transcript)[-400000:]
+                resp = llm_sess.send_turn(sys_prompt, full_prompt)
+            if not resp.ok:
+                raise RuntimeError(resp.error or f"AI 引擎返回失败（model={resp.model}）")
+
+            parsed = resp.parsed or {}
+            action = str(parsed.get("action") or "").strip().lower()
+
+            if action in ("tool_call", "tool_calls"):
+                raw_calls: list[dict[str, Any]] = []
+                if action == "tool_calls" and isinstance(parsed.get("calls"), list):
+                    raw_calls = [c for c in parsed["calls"][:8] if isinstance(c, dict) and c.get("tool")]
+                elif parsed.get("tool"):
+                    raw_calls = [{"tool": parsed.get("tool"), "args": parsed.get("args")}]
+
+                if raw_calls:
+                    thought = redactor.redact(str(parsed.get("thought") or ""))
+                    batch_outputs: list[str] = []
+                    per_call_budget = max(24000, 120000 // len(raw_calls))
+                    for call_idx, call_spec in enumerate(raw_calls, 1):
+                        tname = str(call_spec.get("tool") or "").strip()
+                        targs = call_spec.get("args") if isinstance(call_spec.get("args"), dict) else {}
+                        self._emit(
+                            ticket_id,
+                            "tool_call",
+                            {
+                                "step": step,
+                                "batch_index": call_idx,
+                                "batch_total": len(raw_calls),
+                                "tool": tname,
+                                "args": targs,
+                                "thought": thought if call_idx == 1 else "",
+                                "repair_round": repair_round,
+                            },
+                        )
+                        tool_res = toolkit.dispatch(tname, targs)
+                        self._emit(
+                            ticket_id,
+                            "tool_result",
+                            {
+                                "step": step,
+                                "tool": tname,
+                                "ok": bool(tool_res.get("ok")),
+                                "error": tool_res.get("error", ""),
+                                "repair_round": repair_round,
+                            },
+                        )
+                        res_json = json.dumps(tool_res, ensure_ascii=False)
+                        if len(res_json) > per_call_budget:
+                            res_json = res_json[:per_call_budget] + "...[TRUNCATED]"
+                        step_tag = f"{step}" if len(raw_calls) == 1 else f"{step}.{call_idx}"
+                        batch_outputs.append(f"[第 {step_tag} 步工具结果 {tname}]:\n{res_json}")
+
+                    remaining = max_steps - step
+                    if remaining <= 0:
+                        budget_note = "[步数预算已用尽] 下一步将禁止再调用工具，准备总结。"
+                    elif remaining <= 2:
+                        budget_note = (
+                            f"[步数预算警告：已完成第 {step}/{max_steps} 步，仅剩 {remaining} 步！]"
+                            + (" 请立即完成最后必要的修改/验证并输出 `action: \"final\"`。" if mode == "bugfix" else " 请立即基于已获取的源码/手册证据输出完整 `action: \"final\"` 解答，不要再盲目搜索。")
+                        )
+                    else:
+                        budget_note = (
+                            f"[步数预算：已完成第 {step}/{max_steps} 步，剩余 {remaining} 步] "
+                            "请继续输出下一个严格 JSON 对象（可用 `tool_calls` 批量调用最多 8 个工具，或信息足够时直接输出 `final`）。"
+                        )
+                    transcript.append("\n\n".join(batch_outputs) + "\n\n" + budget_note)
+                    continue
+
+            if action == "final" or "answer_markdown" in parsed:
+                final_payload = parsed
+                break
+
+            if step == max_steps:
+                final_payload = {"action": "final", "answer_markdown": redactor.redact(resp.raw_text)}
+                break
+            transcript.append("格式提示：请严格输出包含 `action: \"tool_calls\"`、`action: \"tool_call\"` 或 `action: \"final\"` 的单个 JSON 对象。")
+
+        if final_payload is None:
+            self._emit(
+                ticket_id,
+                "llm_thinking",
+                {
+                    "step": max_steps,
+                    "max_steps": max_steps,
+                    "model": model_name,
+                    "repair_round": repair_round,
+                    "message": "已达探索步数上限，正在汇总前序已读取的源码证据并生成最终结论...",
+                },
+            )
+            synth_instruction = (
+                "【强制收尾指令】单次工具探索步数已达上限，严禁再输出 tool_call / tool_calls！"
+                "请严格基于前序已读取的源码与手册证据，立刻输出单个 `action: \"final\"` JSON 对象，清晰交代："
+                "1) 已查明的根因或现象解释；2) 给用户的明确处理/排查步骤；3) 若属于代码缺陷且本轮尚未来得及修改，明确说明尚未改动的具体文件与建议缩小范围重试的方向。"
+            )
+            transcript.append(synth_instruction)
+            try:
+                use_delta = (is_persistent and getattr(llm_sess, "turn_count", 0) > 0) or (
+                    not is_persistent and getattr(llm_sess, "conversation_id", "") and cfg.ai.backend == "agy_cli"
+                )
+                synth_prompt = transcript[-1] if use_delta else "\n\n---\n\n".join(transcript)[-400000:]
+                s_resp = llm_sess.send_turn(sys_prompt, synth_prompt)
+                if not s_resp.ok and use_delta:
+                    llm_sess.close()
+                    if hasattr(llm_sess, "conversation_id"):
+                        llm_sess.conversation_id = ""
+                    s_resp = llm_sess.send_turn(sys_prompt, "\n\n---\n\n".join(transcript)[-400000:])
+                if s_resp.ok and isinstance(s_resp.parsed, dict) and s_resp.parsed.get("answer_markdown"):
+                    final_payload = s_resp.parsed
+                elif s_resp.ok and s_resp.raw_text:
+                    final_payload = {"action": "final", "answer_markdown": redactor.redact(s_resp.raw_text)}
+            except Exception:
+                pass
+
+        if final_payload is None:
+            final_payload = {
+                "action": "final",
+                "answer_markdown": "已达到单次沙箱步数上限且自动收尾汇总失败，请查看时间线中的排查进度或缩小问题范围后重试。",
+            }
+        return final_payload
 
     def _handle_verified_ticket(
         self,
